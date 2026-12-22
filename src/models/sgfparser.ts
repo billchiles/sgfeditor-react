@@ -5,7 +5,6 @@
 /// nodes could represent setup for a problem.
 ///
 import { StoneColors, Board, Move } from "./Board";
-import { parserSignalBadMsg } from "./Game";
 
 export class ParsedGame {
   properties: Record<string, string[]> = {}; // Always have parsed root properties
@@ -169,8 +168,9 @@ function parseNodesToMoves (lexer: Lexer): Move {
   throw new SGFError(`Unexpectedly hit EOF -- file location ${lexer.location}.`);
 }
 
-/// parseNodeToMove parses a single node from the lexer, returning a Move with parsed properties and
-/// possibly a bad node message.
+/// parseNodeToMove parses a single node from the lexer, returning a Move parsedProperties fill in,
+/// but they could be empty.  Lifting nodes determines if move is an edit node and sets its color and
+/// coordinates properties.
 ///
 export function parseNodeToMove (lexer: Lexer): Move {
   // Later when rendered, we fix up the move from properties.
@@ -182,13 +182,6 @@ export function parseNodeToMove (lexer: Lexer): Move {
   while (lexer.hasData()) {
     const id = lexer.getPropertyId();
     if (id === null) {
-      if (! ("B" in props || "W" in props)) {
-        // game.cs liftPropertiesToMove sets parsedBadNodeMessage to null and move as isEditNode,
-        // removing this sentinel value.  Keep this signal for nodes with no B/W so that legacy error 
-        // paths can distinguish parsed state in liftPropertiesToMove and renumberMoves can check
-        // isEditNode before readyForRendering was called on the Move.
-        move.parsedBadNodeMessage = parserSignalBadMsg;
-      }
       // Expected return from here due to no properties or syntax at end of properties (id == null)
       move.parsedProperties = props;
       return move;

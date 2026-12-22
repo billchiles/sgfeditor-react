@@ -1,5 +1,4 @@
 import { debugAssert } from "../debug-assert";
-import { parserSignalBadMsg } from "./Game";
 
 export const StoneColors = {
   Black: "black",
@@ -139,49 +138,38 @@ export class Board {
 /// Moves (and IMoveNext for Adornments too)
 ///
 
-// LEGACY type due to having to abandon C# dynamic when .NET broke the dynamic support and inline
-// caching so that the language feature was unusably slow, and we had to add another first class
-// named type for a few places in the code.  In Typescript we could return to structural types, but
-// the need for this is totally gone now that we removed the old parser output type.
-//
-// export interface IMoveNext {
-//      readonly IMNColor: StoneColor;
-//      readonly IMNNext: IMoveNext | null;
-//      readonly IMNBranches: IMoveNext[] | null;
-//    }
-
 export class Move { //implements IMoveNext {
-  row: number; // not set when Move.rendered is false, representing nodes parsed in a file
-  column: number; // not set when Move.rendered is false, representing nodes parsed in a file
-  color: StoneColor; // not set when Move.rendered is false, representing nodes parsed in a file
-  number: number; // move count, from 1.  All alternate moves in variation tree have the same number.
-  // HACK: set isPass on new Move() if indexes are NoIndex, but can set isPass directly to false
-  // while indexes remain NoIndex.  If move.rendered is false or move.isEditNode is true, this is 
-  // the case.
-  _isPass: boolean; // True when row, col are both Board.NoIndex
+  row: number; // not set until isLifted is true, parsedPropeties has info until then
+  column: number; // not set until isLifted is true, parsedPropeties has info until then
+  color: StoneColor; // not set until isLifted is true, parsedPropeties has info until then
+  // move count, 1-based for played moves, 0 for edit nodes.  
+  // All alternate moves in variation tree have the same number.
+  number: number; 
+  // Parsed nodes start with isPass false disregarding coordinates.  Lifted edit nodes use isPass
+  // true to flow past some code.
+  _isPass: boolean;
   previous: Move | null;
   next: Move | null; // null when no next move (same if start node of empty board)
   deadStones : Move[]; // never null
   branches: Move[] | null; // Branches is null when there is zero or one next move.
   adornments: Adornment[];
   comments: string;
+  // if rendered true then isLifted is true.  A rendered move has capture or edit stone lists
+  // initialized, its adornments converted from any parsed properties, and its immediate successor
+  // nodes lifted.  This does not mean the move is currently on the board.
   rendered: boolean;
-  // isLifted denotes the state between a purely parsed node when some parsed properties have been
-  // lifted to the Move object's properties.  Properties that remain in parsedProperties are
-  // unrendered adornments and edit node properties.  There may also be unknown properties we just
-  // pass through to file writing.
+  // isLifted denotes the state between a purely parsed node and a readied for rendering Move.
+  // color, coordinates, isPass/isEditNode, and comments Move properties represent truth after
+  // lifting.  Properties that remain in parsedProperties are unrendered adornments, edit node
+  // properties, and unknown properties we just pass through to file writing.
   isLifted: boolean;
-  // raw SGF properties from a file, lifted to move when they are readied for rendering
+  // Unlifted game-tree moves have a non-null raw property bag, even for an empty SGF node.
   parsedProperties: Record<string, string[]> | null;
-  // parsedBadNodeMessage has a conflated purpose.  Originally, it marked an SGF node as having
-  // no move info (that is, no "B" or "W" attribute), and it still does that.  We also used it to 
-  // propagate more detailed info from called functions, such as listPropertiesToMove, to callers 
-  // who message to users.  We don't need to do this now that EditNodes are implemented, but we
-  // continue to use this parse-time taint to indicate the SGF node is an EditNode before rendering.
+  // LEGACY error message carrier when lifting nodes, but no one sets this, always null now
   parsedBadNodeMessage: string | null;
-  // True when this Move represents an SGF node with AB/AW/AE properties (no B/W).
-  // Can only test this if liftPropertiesToMove has been called on Move.
-  isEditNode: boolean; 
+  // True for a non-root SGF node without B or W properties.  There could be no edits, comments, or
+  // adornments.  Only valid if isLifted true, use isEditNodeMaybeUnrendered() if maybe parse node.
+  isEditNode: boolean;
   // EditNodes have three lists of stones for AB, AW, and AE.
   addedBlackStones: Move[]; // never null
   addedWhiteStones: Move[]; // never null
@@ -251,52 +239,22 @@ export class Move { //implements IMoveNext {
       return StoneColors.NoColor; 
 } // colorMaybeUnrendered()
 
-  /// isEditNodeMaybeUnrendered returns if move is an Editnode when it is possible it is not a 
-  /// rendered move.  Technically, if liftPropertiesToMove has been called on this Move, then its
-  /// isEditNode property is valid.  Most code operates on rendered or lifted Move objects.
-  /// TreeView and things that iterate Moves beyond replayed moves (renumberMoves()) need this
-  /// access.
+  /// isEditNodeMaybeUnrendered returns isEditNode kind even before lifting.  For parsed nodes,
+  /// absence of B and W is sufficient, and the property bag may be empty, no edits.  TreeView and
+  /// renumberMoves need this function because they traverse beyond the lifted portion of the game
+  /// tree.
   ///
   isEditNodeMaybeUnrendered (): boolean {
-    // return this.isEditNode ||
-    //        (! this.rendered && this.parsedBadNodeMessage === parserSignalBadMsg);
-    if (this.isEditNode) return true;
-    if (this.rendered) return false;
-    // if isEditNode and rendered are false, then parsedProperties holds the final answer.
-    // Legacy sentinel used by older flows === no "B" and no "W", sort of hack short-circuit test
-    if (this.parsedBadNodeMessage === parserSignalBadMsg) return true; // Parser output node flag
-    // Could be cross game paste of parser-like generated nodes, so dig for AB/AW/AE in props.
-    const p = this.parsedProperties;
-    if (p !== null && (("AB" in p) || ("AW" in p) || ("AE" in p))) return true;
-    return false;
+    if (this.isLifted) return this.isEditNode;
+    const props = this.parsedProperties;
+    debugAssert(props !== null, "Unlifted move should still have parsedProperties.");
+    return ! ("B" in props || "W" in props);
   } // isEditNodeMaybeUnrendered()
 
   addAdornment (a: Adornment) {
     this.adornments.push(a);
   }
 
-  // IMoveNext:
-  //
-  // get IMNColor (): StoneColor {
-  //   if (this.rendered)
-  //     return this.color;
-  //   else {
-  //     if ("B" in this.parsedProperties!)
-  //       return StoneColors.Black;
-  //     else if ("W" in this.parsedProperties!)
-  //       return StoneColors.White;
-  //     else
-  //       return StoneColors.NoColor;
-  //   }
-  // }
-  // ///
-  // get IMNNext (): IMoveNext | null {
-  //   return this.next;
-  // }
-  // ///
-  // get IMNBranches (): IMoveNext[] | null {
-  //   return (this.branches === null) ? null : this.branches;
-  // }
 } // Move class
 
 ///

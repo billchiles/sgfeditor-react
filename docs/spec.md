@@ -242,7 +242,7 @@ Important fields:
 1. **Parsed (raw)**
    * `rendered === false`
    * `isLifted === false`
-   * `parsedProperties` contains the SGF properties as parsed
+   * `parsedProperties` contains the SGF properties as parsed (non-null, possibly `{}`)
    * modeled fields (`row`, `column`, `color`, `isPass`, `comments`, `isEditNode`, etc.)
      are not yet authoritative
 
@@ -266,8 +266,10 @@ Important fields:
 
 Core invariant:
 
-* Once `isLifted === true`, modeled SGF properties must be read from the live `Move`,
-  not from `parsedProperties`.
+* Once `isLifted === true`, lifted SGF properties must be read from the live `Move`,
+  not from `parsedProperties`.  For game-tree moves, `rendered` implies `isLifted`.
+* `parsedBadNodeMessage` is null unless an actual interpretation error is known.  It is not
+  used for node classification.
 
 ### 4.3 Branch invariants
 
@@ -285,7 +287,7 @@ Core invariant:
 
 ### 4.5 isEditNode Invariant
 
-move.isEditNode is only valid to test after calling liftPropertiesToMove or testing that move.rendered is true.  Code that traverses the game tree beyond rendered moves (tree view node display, renumberMoves(), etc.) should call move.isEditNodeMaybeUnrendered().  A couple places that advance through moves call liftPropertiesToMove and then test move.isEditNode.
+`move.isEditNode` is authoritative once `move.isLifted` is true.  Before lifting, absence of B and W in the non-null property bag identifies an edit node, including an empty node.  Code that traverses the game tree beyond lifted moves (tree view node display, `renumberMoves()`, etc.) should call `move.isEditNodeMaybeUnrendered()`.  Root state and synthetic board stones are not parsed game-tree nodes.
 
 ### 4.6 color Invariant
 
@@ -319,7 +321,7 @@ Current design:
 * move tree is represented directly as `Move` objects
 * each node carries `parsedProperties` for SGF fidelity and to lazily reify Move via `liftPropertiesToMove` and `readyForRendering`.
 
-**Parser output invariant:** When a `Move` comes **directly from the parser**, it starts with `row = Board.NoIndex`, `column = Board.NoIndex`, `color = NoColor`, **`isPass = false`**, `rendered = false`, and `parsedProperties` set to the raw SGF props. The parser **does not** decide pass/non-pass. (This matches `parseNodeToMove` setting `move.isPass = false`.) 
+**Parser output invariant:** When a `Move` comes **directly from the parser**, it starts with `row = Board.NoIndex`, `column = Board.NoIndex`, `color = NoColor`, **`isPass = false`**, `rendered = false`, `isLifted = false`, and `parsedProperties` set to the raw SGF props (possibly empty). The parser **does not** decide pass/non-pass.  (This matches `parseNodeToMove` setting `move.isPass = false`.)
 
 ### 5.2 Lift contract (parsed properties to Move properties)
 
@@ -328,11 +330,11 @@ Must call `liftPropertiesToMove` before first render/replay of parsed nodes (mus
 It maps SGF properties into `Move` fields:
 
 * B/W -> normal move semantics
-* AB/AW/AE (without B/W) -> edit/setup node semantics (`isEditNode`, pass-like coordinates)
+* No B or W -> edit node semantics (`isEditNode`, `NoColor`, `number = 0`, pass-like coordinates).  This includes setup, comment-only, adornment-only, unknown-property-only and empty nodes.
 
 It also advances the node from **Parsed** to **Lifted** state:
 
-* sets `move.isLifted = true`
+* sets `move.isLifted = true` after lifting; subsequent lifting calls return the already lifted move unchanged
 * removes modeled properties from `parsedProperties` as they are lifted
 * may leave `parsedProperties` containing only:
   * unknown SGF properties
@@ -341,6 +343,8 @@ It also advances the node from **Parsed** to **Lifted** state:
 * may set `parsedProperties = null` when no properties remain
 
 **Authoritative pass decision:** `liftPropertiesToMove(move, size)` computes coordinates from `B[...]` or `W[...]`. If those coordinates are empty (`""` → `NoIndex`), **it sets `move.isPass = true`**; otherwise the move becomes a normal point move with concrete `row/column` and color. 
+
+Edit nodes also use `isPass = true` internally to represent `NoIndex` coordinates, but they are not actual passes and do not consume a turn.
 
 **Constructor vs parser:** The `Move` **constructor** keeps its current behavior for user-created moves: if you construct with `row/column = NoIndex`, the constructor sets `isPass = true`. This does **not** apply to parser-created moves because the parser immediately overrides `isPass` to `false` until `liftPropertiesToMove` runs.
 
@@ -366,7 +370,7 @@ Preconditions:
 Responsibilities:
 
 * normal node: compute `deadStones` if applicable via `checkForKill`
-* edit node: materialize edit lists (`addedBlackStones`, `addedWhiteStones`, `editDeletedStones`)
+* edit node: materialize edit lists (`addedBlackStones`, `addedWhiteStones`, `editDeletedStones`) when setup properties remain; a null property bag requires no setup work
 * lift next/branches for future replay steps
 * mark `move.rendered = true`
 
@@ -398,7 +402,7 @@ Serialization hygiene rule:
 Node writing rules:
 
 * normal move -> `B` or `W`
-* edit node -> `AB`/`AW`/`AE`, remove any `B`/`W`
+* edit node -> `AB`/`AW`/`AE` as applicable, remove any `B`/`W`.  Preserve the node even if its property bag is empty; do not invent a pass or prune it.
 * include comments/adornments per runtime state
 
 Cross-game paste contract:
@@ -460,14 +464,12 @@ Then restore counter/turn context from previous real move as needed.
 
 ### 7.1 Intent
 
-* Support SGF setup properties `AB`, `AW`, `AE` in the middle of a game tree.
-* Represent these as **edit nodes** in the model (`move.isEditNode === true`), distinct from
-  normal play moves.
-* Edit nodes are entered via explicit edit mode (F2 / Edit button), not implicitly by navigation.
+* Represent all non-root SGF nodes without B or W as **edit nodes** in the model (`move.isEditNode === true`), distinct from normal play moves.  Setup properties `AB`, `AW`, `AE` may change stones; comment-only, adornment-only, unknown-property-only and empty nodes need not change stones.
+* Interactive edit mode (F2 / Edit button) creates or modifies setup nodes as before.  Navigating to an edit node does not enter edit mode.
 
 ### 7.2 Invariants
 
-* `move.isEditNode` marks setup/edit node, but it is only valid to test this after calling liftPropertiesToMove or testing that move.rendered is true
+* `move.isEditNode` marks a non-played node and is authoritative after lifting; use `isEditNodeMaybeUnrendered()` for parsed nodes.
 * Added stones in an edit session are stored as `Move`s with:
   * `isEditNodeStone = true`
   * `editParent = <edit node>` (null if edit node is root board node / Game object)
@@ -1068,8 +1070,7 @@ checkDirtySave no longer relies on `lastCommand` to skip dirty save prompt in or
 
 Tree view no longer needs a registered remapper because we erased ParseNode from the code and no longer hot swap a Move for a ParseNode in the game tree.  The remapper and callback are still wired up in the code but not called.
 
-`parsedBadNodeMessage` has a conflated purpose.  Originally, it marked an SGF parsed node as having no move info (that is, no "B" or "W" attribute), and the parser still does that.  Game replay used `parsedBadNodeMessage` to propagate more detailed info from called functions, such as listPropertiesToMove, to callers who message to users.  We don't need to taint parse nodes now that edit / setup nodes are implemented, but the code still uses this parse-time taint to indicate the SGF node is an EditNode before rendering.  We could change the code to set isEditNode in the parser and investigate if propagating error info up from called functions is no longer needed in game.ts.
-
+Historically, `parsedBadNodeMessage` was also a parser sentinel for nodes without B/W.  Classification now derives from the raw properties before lifting and `isEditNode` after lifting.  The field remains available for actual interpretation errors; review its remaining responsibilities separately.
 
 ### 18.2 ParsedNode terminology
 
@@ -1098,4 +1099,4 @@ avoid mixed models in active guidance.
 ## 20) Future cleanup backlog (non-blocking)
 
 * Add focused regression tests.
-* Consider marking isEditNode in parser and discontinuing `parserSignalBadMsg` and cleaning up current references to sentinel value.
+* Review the remaining delayed interpretation-error contract after import validation.

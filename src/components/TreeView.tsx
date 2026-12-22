@@ -185,12 +185,6 @@ export default function TreeView ({ treeViewModel, current, className }: Props) 
   }, [app, treeViewMoveMap]); // gameTreeMouseDown()
 
   function gotoGameTreeMove(move: Move): boolean {
-    // Hack attempt to abort tree clicks on bad parse nodes.  Check for a sentinel taint (don't need
-    // to compare string's contents), then disallow clicking on bad moves for bad parse nodes in the
-    // game tree.
-    // LEGACY: We can now advance through these nodes.
-    // if (move.parsedBadNodeMessage !== null) 
-    //   return false;
     const g = app.getGame();
     //if (!g) return false;
     let res = true;

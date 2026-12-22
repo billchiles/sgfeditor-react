@@ -25,7 +25,8 @@ If you click on an adornment location twice, it toggles whether there is an ador
 AB/AW/AE EDIT MODE:
 F2 toggles Edit Mode (shift-F2 exits) in which left click places black stones or 
 removes existing stones, and right click places white stones or removes existing stones.
-This creates setup nodes in the middle of the game.
+This creates setup nodes in the middle of the game.  SGF nodes without a played move,
+including empty nodes and comment-only nodes, also appear as edit nodes in the tree.
 
 KEEPING FOCUS ON BOARD FOR KEY BINDINGS
 Escape will always return focus to the board so that the arrow keys work
