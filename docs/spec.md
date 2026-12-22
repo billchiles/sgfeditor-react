@@ -427,7 +427,8 @@ Root setup contract:
 
 * place move stone (unless pass)
 * handle capture lists and prisoner updates
-* update `nextColor` and `moveCount`
+* after successful replay, increment `moveCount` and set `nextColor` opposite the recorded B/W color, including passes and replay over an edit stone
+* a rejected replay leaves the board, prisoner counts, turn, move count and current pointer at the previous position
 * first-time parsed nodes get readied (`rendered` = true transition)
 
 ### 6.2 Replay edit/setup node
@@ -443,6 +444,7 @@ Root setup contract:
 * remove stone (if not pass and if game tree Move was placed on the board which doesn't happen if an edit stone conflicts at the Move location)
 * restore captured stones from `deadStones`
 * reverse prisoner / move counter updates
+* derive `nextColor` from the last preceding actual B/W move (skipping edit nodes), or from the starting-board color convention if none exists.  This also handles nonalternating imported moves.
 
 ### 6.4 Unwind edit/setup node
 
@@ -451,12 +453,15 @@ Inverse order is required (finesses case where user removed pre-existing stone a
   1) remove stones added by edit node
   2) restore stones recorded in `editDeletedStones`
 
-Then restore counter/turn context from previous real move as needed.
+Neither replay nor unwind of an edit node changes `moveCount`, `nextColor` or prisoner counts.
 
 ### 6.5 Navigation and edit mode
 
 * most commands, including navigation commands, exit edit mode first
 * navigating to an edit node does not auto-enter edit mode
+* Home restores the starting-board turn convention: white setup stones imply Black to play; otherwise black setup or a handicap implies White; otherwise Black.  Empty setup arrays alone do not change the color.
+* End relies on replay to maintain move count and turn.  Tree paths use `treeDepth` rather than played-move number; a failed path leaves the model at the last successfully replayed node, whose comment the tree view displays.
+* New interactive edit nodes have depth one greater than their parent.  Pasted subtrees are renumbered from the destination game count, with zero for edit nodes and consecutive numbers for B/W nodes; depth counts every node.
 
 ---
 

@@ -19,13 +19,13 @@ export class Game {
   currentMove: Move | null; // this is null when at the game start or empty board
   size: number;
   board: Board;
-  nextColor!: StoneColor; // bang because constructor -> initHandicapNextColor
+  nextColor: StoneColor;
   moveCount: number; // starts at zero, add one when making new moves
   branches: Move[] | null; // null if only one next move
   komi: string;
-  handicap!: number; // bang because constructor -> initHandicapNextColor
-  handicapMoves!: Move[] | null; // bang because constructor -> initHandicapNextColor
-  allWhiteMoves!: Move[] | null; // bang because constructor -> initHandicapNextColor 
+  handicap!: number; // bang because constructor -> initHandicap
+  handicapMoves!: Move[] | null; // bang because constructor -> initHandicap
+  allWhiteMoves: Move[] | null;
   filename: string | null; // fullpath if platform provides it
   filebase: string | null; // <name>.<ext>
   saveCookie: unknown | null; // fileHandle if platforms supports it, otherwise string token
@@ -69,12 +69,12 @@ export class Game {
     this.firstMove = null;
     this.currentMove = null;
     this.moveCount = 0;
-    this.initHandicapNextColor(handicap, handicapStones, allWhite);
+    this.initHandicap(handicap, handicapStones);
     this.allWhiteMoves = null;
     if (allWhite !== null)
       // Don't set this.allWhiteMoves = allWhite because makeWhiteEditStone pushes the stone again
       allWhite.forEach(m => {this.board.addStone(m); this.makeWhiteEditStone(m, null);});
-    // this.allWhiteMoves = allWhite
+    this.nextColor = this.rootNextColor();
     this.filename = null;
     this.filebase = null;
     this.saveCookie = null;
@@ -100,33 +100,20 @@ export class Game {
   static readonly DefaultKomi = "6.5";
 
 
-  /// initHandicapNextColor sets the next color to play and sets up any handicap state.
-  /// If there is a handicap, the moves may be specified in a parsed game; otherwise, this
-  /// fills in traditional locations. This sets nextColor based on handicap since sgfeditor ignores
-  /// the PL property in root node.
+  /// initHandicap sets up black stones on the starting board.  If there is a handicap, the
+  /// moves may be specified in a parsed game; otherwise, this fills in traditional locations.
   ///
-  private initHandicapNextColor (handicap: number, handicapStones: Move[] | null,
-                                 allWhite: Move[] | null): void {
+  private initHandicap (handicap: number, handicapStones: Move[] | null): void {
     this.handicap = handicap;
     if (handicap === 0) {
-      // Even if no handicap, could have All Black (AB) property in game root, which we model as handicap.
-      if (handicapStones && handicapStones.length > 0) {
+      // Even if no handicap, could have All Black (AB) property in game root, which we model as
+      // handicap.
+      if (handicapStones !== null)
         for (const m of handicapStones) this.board.addStone(m);
-        this.nextColor = StoneColors.White;
-      } else {
-        this.nextColor = StoneColors.Black;
-      }
       this.handicapMoves = handicapStones;
-      if (allWhite !== null) this.nextColor = StoneColors.Black;
-      // this.nextColor = (allWhite !== null) ? StoneColors.Black : 
-      //                                        StoneColors.White; // AW trumps next color
       return;
     }
     // handicap > 0
-    this.nextColor = StoneColors.White;
-    if (allWhite !== null) this.nextColor = StoneColors.Black;
-    // this.nextColor = (allWhite !== null) ? StoneColors.Black : 
-    //                                        StoneColors.White; // if AW, ignore handicap to set color
     this.handicapMoves = [];
     // Make all the standard handicap stones based on count
     // Do not mark as isEditStone, we should get conflict dialogs if replaying a conflicting move
@@ -159,7 +146,19 @@ export class Game {
         this.handicapMoves.push(m);
         this.board.addStone(m);
     }
-  } // initHandicapNextColor
+  } // initHandicap
+
+  /// rootNextColor returns the starting color using the existing handicap/setup convention.  White
+  /// setup stones take precedence over black setup or handicap (copied KGS behavior).  An empty
+  /// setup list does not by itself change the starting color.  SGF root PL is not supported.
+  ///
+  private rootNextColor (): StoneColor {
+    if (this.allWhiteMoves !== null && this.allWhiteMoves.length > 0)
+      return StoneColors.Black;
+    if (this.handicap > 0 || (this.handicapMoves !== null && this.handicapMoves.length > 0))
+      return StoneColors.White;
+    return StoneColors.Black;
+  }
 
   ///
   //// Making Moves
@@ -206,7 +205,6 @@ export class Game {
     if (move.color === StoneColors.White && ! move.isPass) {
       move.whiteIndex = this.nextWhiteIndex();
     }
-
     // Now check if we really are branching, choosing a branch already existing, or had an issue.
     // If we're branching, makeBranchingMove handles empty board branches, first move, next/prev, etc.
     if (maybeBranching) {
@@ -240,7 +238,7 @@ export class Game {
         move.previous = curMove;
       }
       this.isDirty = true;
-    }
+    } //else maybeBranching
     // Move is new, regardless of branching, did not find pre-existing move where user clicked to advance to.
     this.saveAndUpdateComments(curMove, move);
     if (!move.isPass) this.board.addStone(move);
@@ -478,6 +476,7 @@ export class Game {
   unwindMove (): Move {
     const current = this.currentMove;
     debugAssert(current !== null, "Prev button should be disabled if there is no current move.")
+    const previous = current.previous;
     // Clean up board for removing move
     if (current.isEditNode) {
       // Remove any stones added by this edit node and restore any stones it removed.
@@ -501,16 +500,15 @@ export class Game {
         current.deadStones.forEach((m) => this.board.addStone(m));
         this.updatePrisoners(current.color, - current.deadStones.length);
       }
-      this.nextColor = current.color; // it’s that player’s turn again
       this.moveCount -= 1;
+      // Games can contain consecutive moves of the same color (parsed or pasted nodes).  The turn
+      // at the previous position depends on the last played move there, not the move we just
+      // unwound.
+      let lastPlayed = previous;
+      while (lastPlayed !== null && lastPlayed.isEditNode) lastPlayed = lastPlayed.previous;
+      this.nextColor = lastPlayed === null ? this.rootNextColor() : oppositeColor(lastPlayed.color);
     }
     // Update model and signal UI
-    const previous = current.previous;
-    if (current.isEditNode && previous !== null) {
-      // After unwinding an edit node, restore counters from the previous real move.
-      this.moveCount = previous.number;
-      this.nextColor = oppositeColor(previous.color);
-    }
     // save current comment into current (origin), then display dest
     this.saveAndUpdateComments(current, previous);
     this.currentMove = previous;
@@ -527,9 +525,9 @@ export class Game {
   }
 
 /// gotoStart -- command entry point.
-/// Resets the model to the initial board state before any moves have been played,
-/// and then resets the UI. This assumes the game has started, but throws an exception to
-/// ensure code is consistent on that.
+/// Resets the model to the initial board state before any moves have been played, and then resets
+/// the UI.  This assumes the game has started, but throws an exception to ensure code is consistent
+/// on that.
 ///
 gotoStart (): void {
   debugAssert(this.currentMove !== null, "Home button shouldn't be active if not current move!");
@@ -539,9 +537,7 @@ gotoStart (): void {
     for (const m of this.handicapMoves) this.board.addStone(m);
   }
   if (this.allWhiteMoves !== null) this.allWhiteMoves.forEach(m => {this.board.addStone(m)});
-  // Same logic that initHandicapNextColor uses ...
-  this.nextColor = (this.allWhiteMoves !== null || this.handicapMoves === null) ? 
-                    StoneColors.Black : StoneColors.White; 
+  this.nextColor = this.rootNextColor();
   this.currentMove = null;
   this.moveCount = 0;
   this.blackPrisoners = 0;
@@ -556,38 +552,31 @@ gotoStart (): void {
 
 
   /// replayMove -- command entry point.
-  /// Adds the next move that follows the current move.  Move made (see make_move).
-  /// Other than marking the next move as the current move with a UI adornment, this handles
-  /// replaying game moves. The next move is always move.next, which points to the selected
-  /// branch if there is more than one next move. If the game hasn't started, or there's no
-  /// next move, this signals an error. This returns the move that was current before
-  /// rewinding. This returns null if it can't replay a move, which means it encountered a
-  /// conflicting move or bad parse node.
+
+ /// Adds the next move that follows the current move.  Move made (see make_move).  Other than
+  /// marking the next move as the current move with a UI adornment, this handles replaying game
+  /// moves.  The next move is always move.next, which points to the selected branch if there is
+  /// more than one next move.  If the game hasn't started, or there's no next move, this signals an
+  /// error.  Returns the replayed move, or null if replay failed due to a conflicting stone or bad
+  /// parsed node.
   ///
   async replayMove (): Promise<Move | null> {
-    const fixup = this.currentMove; // save for catch block
-    // Advance this.currentMove
-    if (this.currentMove === null) {
-      this.currentMove = this.firstMove;
-    } else {
-      debugAssert(this.currentMove.next !== null, "Next button should be disabled if no next move.")
-      this.currentMove = this.currentMove.next;
-    }
-    // Try to replay ...
-    const [retMove, hadParseErr] = this.replayMoveUpdateModel(this.currentMove!); // ! def not null
+    const previous = this.currentMove;
+    const next = previous === null ? this.firstMove : previous.next;
+    debugAssert(next !== null, "Next button should be disabled if no next move.");
+    const [retMove, hadParseErr] = this.replayMoveUpdateModel(next);
     if (retMove === null) {
-      // Current move comes back if some branches had bad parsed nodes, but some branches were good.
-      // ! on this.message because must be defined if replaying, and ! on currentmove tested above
-      await nextMoveDisplayError(this.message!.message, this.currentMove!); // ! cuz must be defined if replaying
-      this.currentMove = fixup;
+      // Keep the current pointer and displayed comment at the last successful position.
+      await nextMoveDisplayError(this.message!.message, next);
       return null;
     }
+    this.currentMove = retMove;
+    this.saveAndUpdateComments(previous, retMove);
     if (hadParseErr) {
-      await nextMoveDisplayError(this.message!.message, this.currentMove!); // ! cuz must be defined if replaying
+      await nextMoveDisplayError(this.message!.message, retMove);
     }
-    this.saveAndUpdateComments(this.currentMove!.previous, this.currentMove);
-    //this.onChange?.(); // UI decides based on non-null return.
-    return this.currentMove;
+    // UI decides based on non-null return.
+    return retMove;
   }
 
   /// canReplayMove -- Entry Point
@@ -601,60 +590,33 @@ gotoStart (): void {
   /// following all the currently selected branches.  This handles all game/board model.
   ///
   async gotoLastMove (): Promise<void> {
-    let current = this.currentMove;
-    const saveOrig = current;
-    let next: Move | null;
-    // If we’re at the initial board, step once to first move
-    if (current === null) {
-      if (this.firstMove === null) return; // Nothing to do.
-      current = this.firstMove;
-      const [ret, err] = this.replayMoveUpdateModel(current);
-      if (ret === null) {
-        // Current move comes back if some branches had bad parsed nodes, but some branches good.
-        await nextMoveDisplayError(this.message!.message, current); // ! cuz can't do cmds before UI done.
-        return; // No model mutations, just return
-      }
-      if (err) {
-        await nextMoveDisplayError(this.message!.message, current);
-      }
-    }
-    // loop over moves replaying them
-    next = current.next;
-    // Walk to last move ...
+    const origin = this.currentMove;
+    let current = origin;
+    let next = current === null ? this.firstMove : current.next;
+    let errorMove: Move | null = null;
+    let firstWarning: Move | null = null;
     while (next !== null) {
-      // const next = current.next;
-      // const [ret, err] = this.replayMoveUpdateModel(next);
-      // if (!ret) {
-      //   if (err) this.message?.info?.("Encountered an SGF parse issue while advancing.");
-      if (this.replayMoveUpdateModel(next)[0] === null) {
-        await nextMoveDisplayError(this.message!.message, next); // ! must be bound if running cmds.
+      const [ret, err] = this.replayMoveUpdateModel(next);
+      if (ret === null) {
+        errorMove = next;
         break;
       }
-      current = next;
+      // Preserve the existing warning policy for rapid navigation: report a warning on the
+      // first move from the starting board, but do not stop on a successful replay.
+      if (current === null && err) firstWarning = ret;
+      current = ret;
       next = current.next;
     }
-    // Finalize state at last move
-    this.saveAndUpdateComments(saveOrig, current);
-    this.currentMove = current;
-    // this.moveCount = current.number;
-    // this.nextColor = oppositeColor(current.color);
-    if (current.isEditNode) {
-      const prev = current.previous;
-      if (prev !== null) {
-        this.moveCount = prev.number;
-        this.nextColor = oppositeColor(prev.color);
-      } else {
-        this.moveCount = 0;
-        // Same logic that initHandicapNextColor uses ...
-        this.nextColor = (this.allWhiteMoves !== null || this.handicapMoves === null) ? 
-                            StoneColors.Black : StoneColors.White; 
-      }
-    } else {
-      this.moveCount = current.number;
-      this.nextColor = oppositeColor(current.color);
+    // Replay maintains counters and turn order, including when the last node is an edit node.
+    // Publish the last successful position before displaying any error or warning dialog.
+    if (current !== null) {
+      this.currentMove = current;
+      this.saveAndUpdateComments(origin, current);
+      this.onChange();
+      this.onTreeHighlightChange();
     }
-    this.onChange(); 
-    this.onTreeHighlightChange();
+    if (firstWarning !== null) await nextMoveDisplayError(this.message!.message, firstWarning);
+    if (errorMove !== null) await nextMoveDisplayError(this.message!.message, errorMove);
   }
 
 
@@ -702,7 +664,6 @@ gotoStart (): void {
     }
     // We've added a stone for move or ignored due to a conflicting stone, now check if first time
     // we've seen this move and need to ready it for rendering.
-    this.nextColor = oppositeColor(move.color);
     let hadParseErr = false;
     if (! move.rendered) {
       // Move just has parsedProperties and has never been displayed.
@@ -719,6 +680,8 @@ gotoStart (): void {
     if (move.whiteIndex < 0 && move.color === StoneColors.White && ! move.isPass) {
       move.whiteIndex = this.nextWhiteIndex();
     }
+    // Only advance the turn and count once the move can be replayed.
+    this.nextColor = oppositeColor(move.color);
     this.moveCount += 1;
     // Apply captures unless we did not actually place the move stone due to an edit-node conflict.
     if (! conflictWithEditStone) {
@@ -981,6 +944,7 @@ readyUnrenderedAdornments (move: Move): void {
     if (this.currentMove === null) {
       // Editing starting board
       await this.editRootStoneClick(row, col, color);
+      this.nextColor = this.rootNextColor();
       this.isDirty = true;
       this.onChange();
       //this.onTreeLayoutChange();
@@ -1049,7 +1013,7 @@ readyUnrenderedAdornments (move: Move): void {
     editMove.isEditNode = true;
     editMove.rendered = true;
     editMove.previous = curMove;
-    //editMove.number = 0;
+    editMove.treeDepth = curMove.treeDepth + 1;
     // If there is any next move (including an edit node), always create a new next sibling branch.
     if (curMove.next !== null) {
       if (curMove.branches !== null) {
@@ -1613,44 +1577,11 @@ readyUnrenderedAdornments (move: Move): void {
     }
     return res.reverse();
   }
-  ///
-  /// getPathToUnnumberedMove is nearly identical to getPathToMove, but unrendered moves don't have
-  /// move numbers.  We have to compute the move number as we walk back to the start.
-  ///
-  // public getPathToUnnumberedMove (move: Move): Array<[number, number]> {
-  //   debugAssert(move !== null, "Must call with non-null parsed node.");
-  //   let parent = move.previous;
-  //   // if (parent === null)
-  //   //   return this.TheEmptyMovePath;
-  //   // No move nums in unrendered move nodes, so count down, then fix numbers at end.
-  //   let moveNum = 1000000;
-  //   const res: Array<[number, number]> = [[moveNum, -1]];
-  //   while (parent !== null) {
-  //     moveNum -= 1;
-  //     if (parent.branches !== null && parent.branches[0] !== move) {
-  //       const loc = parent.branches.indexOf(move);
-  //       debugAssert(loc !== -1, "Move must be in game.");
-  //       res.push([moveNum, loc]);
-  //     }
-  //     move = parent;
-  //     parent = move.previous;
-  //   }
-  //   moveNum -= 1;
-  //   // Add tuple for move zero if we need to select a branch from the empty board state.
-  //   if (this.branches !== null && this.branches[0] !== move) {
-  //     const loc = this.branches.indexOf(move);
-  //     debugAssert(loc !== -1, "Move must be in game.");
-  //     res.push([moveNum, loc]); // moveNum becomes a zero when we fix numbers below.
-  //   }
-  //   // Fix up numbers to match move numbers.
-  //   const final = res.map(pair => [pair[0] - moveNum, pair[1]] as [number, number]);
-  //   return final.reverse();
-  // }
-
-  /// advanceToMovePath takes a path, where each tuple is a move number and the
-  /// branch index to take at that move.  The branch is -1 for the last move.
-  /// This returns true if successful, null if the path was bogus, or we encounter
-  /// a move conflict in the game tree (can happen from pastes).
+  
+  /// advanceToMovePath takes a path, where each tuple is a move depth (from root) and the branch
+  /// index to take at that depth.  The branch is -1 for the destination.  Returns false on a replay
+  /// failure (bad path or move conflicts with stone on the board), leaving the model at the last
+  /// successful position.  The caller displays its comment.
   ///
   public advanceToMovePath (path: Array<[number, number]>): boolean {
     debugAssert(this.currentMove === null, "Must be at beginning of empty game board.");
@@ -1667,16 +1598,10 @@ readyUnrenderedAdornments (move: Move): void {
       this.setCurrentBranch(0);
     }
     let curMove = this.firstMove!; // Set after possible call to SetCurrentBranch.
-    const stuff = this.replayMoveUpdateModel(curMove);
-    const retmove = stuff[0];
-    if (retmove === null || stuff[1]) { // return false even if move to keep old behavior here.
-      // Current move comes back if some branches had bad parsed nodes, but some branches good.
-      // However due to the uses of AdvanceToMovePath (clicking in game tree, switching games,
-      // undoing game creation as a cleanup), we stop propagating the difference of no possible move
-      // vs. a move that works while a sibling move has a parsed node issue.  Users can use arrows
-      // after the ffwd op to see the error display.
-      return false;
-    }
+    // Ignore errors lifting successor nodes if the current move replayed successfully.
+    // The board and game counters have already advanced in that case.
+    if (this.replayMoveUpdateModel(curMove)[0] === null) return false;
+    this.currentMove = curMove;
     let next = curMove.next;
     // Walk to last move on path ...
     for (const n of path) {
@@ -1684,16 +1609,15 @@ readyUnrenderedAdornments (move: Move): void {
       // Play moves with no branches or all taking default zero branch ...
       while (curMove.treeDepth !== target) {
         if (curMove.branches !== null && curMove.branches[0] !== next) {
-          this.currentMove = curMove; // Must set this before calling SetCurrentBranch.
           this.setCurrentBranch(0);
           next = curMove.next; // Update next, now that curMove is updated.
         }
         if (this.replayMoveUpdateModel(next!)[0] === null) {
           // had issue with rendering parsed node or conflicting location for pasted move
-          this.currentMove = curMove;  // Restore state to clean up.
           return false;
         }
         curMove = next!;
+        this.currentMove = curMove;
         next = curMove.next;
       }
       // Select next moves branch correctly ...
@@ -1701,15 +1625,14 @@ readyUnrenderedAdornments (move: Move): void {
       if (branch === -1) break;
       debugAssert(curMove.branches !== null && branch > 0 && branch < curMove.branches.length,
                   "Move path does not match game's tree.");
-      this.currentMove = curMove; // Needs to be right for SetCurrentBranch.
       this.setCurrentBranch(branch);
       next = curMove.next; // Update next, now that curMove is updated.
       if (this.replayMoveUpdateModel(next!)[0] === null)
         return false;
       curMove = next!; // until we get to the end, there is always a next
+      this.currentMove = curMove;
       next = curMove.next;
     }
-    this.currentMove = curMove;
     return true;
   } // advanceToMovePath()
 
@@ -1875,17 +1798,17 @@ readyUnrenderedAdornments (move: Move): void {
       else
         this.branches.push(new_move);
       this.firstMove = new_move;
-      new_move.number = new_move.isEditNode ? 0 : 1;
-      new_move.treeDepth = 1;
     } else {
       // If we had a move to cut, then clearly there are moves in the game.  If there is no first
       // move, then user must have cut the only first move there was and is now pasting it back.
       // There is no branching initial board state if there was no first move.
       this.firstMove = new_move;
-      new_move.number = new_move.isEditNode ? 0 : 1;
-      new_move.treeDepth = 1;
     }
     new_move.previous = cur_move;  // stores null appropriately when no current
+    // The inserted node determines whether it bumps the move counter.  The parent may be an edit
+    // node with number zero, so use the game count rather than the parent's number.
+    new_move.number = new_move.isEditNode ? 0 : this.moveCount + 1;
+    new_move.treeDepth = cur_move === null ? 1 : cur_move.treeDepth + 1;
     this.isDirty = true;
     renumberMoves(new_move, new_move.isEditNode ? this.moveCount : null);
     // If pasting this game's cut move, then set to null so that UI disables pasting.
@@ -2406,9 +2329,7 @@ function pasteNextMove (move: Move, cutMove: Move): void {
     move.next = cutMove;
   }
   cutMove.previous = move;
-  // moves further out are renumbered by pastMoveInsert
-  cutMove.number = move.isEditNode ? 0 : move.number + 1; 
-  cutMove.treeDepth = move.treeDepth + 1;
+  // pasteMoveInsert assigns numbering and depth for the entire inserted subtree.
 }
 
 /// renumberMoves takes a move with the correct number assignment (or an countOverride number
