@@ -138,7 +138,7 @@ function parseNodesToMoves (lexer: Lexer): Move {
     const ch = lexer.scanFor(";()", undefined);
     if (ch === ";") {
       if (branchingYet)
-        throw new SGFError(`Found node after branching started -- file location ${lexer.location}.`);
+        throw new SGFError(`Found node after branching started -- ${lexer.describeLocation(lexer.location - 1)}.`);
       const next = parseNodeToMove(lexer);
       curMove.next = next;
       next.previous = curMove;
@@ -162,10 +162,10 @@ function parseNodesToMoves (lexer: Lexer): Move {
       }
       return first;
     } else {
-      throw new SGFError(`SGF file is malformed at char ${lexer.location}`);
+      throw new SGFError(`SGF file is malformed at ${lexer.describeLocation(lexer.location)}`);
     }
   }
-  throw new SGFError(`Unexpectedly hit EOF -- file location ${lexer.location}.`);
+  throw new SGFError(`Unexpectedly hit EOF -- ${lexer.describeLocation(lexer.location)}.`);
 }
 
 /// parseNodeToMove parses a single node from the lexer, returning a Move parsedProperties fill in,
@@ -187,7 +187,7 @@ export function parseNodeToMove (lexer: Lexer): Move {
       return move;
     }
     if (id in props) {
-      throw new SGFError(`Encountered ID, ${id}, twice for node -- file location ${lexer.location}.`);
+      throw new SGFError(`Encountered ID, ${id}, twice for node -- ${lexer.describeLocation(lexer.location - id.length)}.`);
     }
     // Loop values for this property id ...
     lexer.scanFor("[", "Expected property value");
@@ -200,7 +200,7 @@ export function parseNodeToMove (lexer: Lexer): Move {
       lexer.location = pos;
     }
   } // while data
-  throw new SGFError(`Unexpectedly hit EOF -- file location ${lexer.location}.`);
+  throw new SGFError(`Unexpectedly hit EOF -- ${lexer.describeLocation(lexer.location)}.`);
 } //parseNodeToMove()
 
 
@@ -222,6 +222,14 @@ class Lexer {
   get location (): number { return this.idx; }
   set location (v: number) { this.idx = v; }
 
+  /// describeLocation takes a zero-based file offset and returns the one-based line and column
+  /// for error messages.  Offsets and columns count JavaScript string (UTF-16) code units.
+  ///
+  describeLocation (offset: number): string {
+    const lines = this.data.slice(0, offset).split(/\r\n|\r|\n/);
+    return `line ${lines.length}, column ${lines[lines.length - 1].length + 1} (offset ${offset})`;
+  }
+
   static readonly WHITESPACE = " \t\n\r\f\v";
 
   /// scanFor scans for any char in chars following whitespace.  If non-whitespace intervenes, this
@@ -230,8 +238,12 @@ class Lexer {
   scanFor (chars: string, errmsg?: string): string {
     const [pos, ch] = this.peekFor(chars);
     if (pos === -1) {
-      if (errmsg) errmsg = `${errmsg} -- file location ${this.idx}`;
-      throw new SGFError(errmsg ?? `Expecting one of '${chars}' while scanning -- file location ${this.idx}`);
+      // Report the unexpected character (or EOF), not the whitespace before it.
+      let offset = this.idx;
+      while (offset < this.len && Lexer.WHITESPACE.includes(this.data[offset])) offset++;
+      const location = this.describeLocation(offset);
+      if (errmsg) errmsg = `${errmsg} -- ${location}`;
+      throw new SGFError(errmsg ?? `Expecting one of '${chars}' while scanning -- ${location}`);
     }
     this.idx = pos; 
     return ch;
@@ -242,7 +254,7 @@ class Lexer {
   ///
   peekFor (chars: string): [number, string] {
     let i = this.idx;
-    while (this.hasData()) {
+    while (i < this.len) {
       const c = this.data[i];
       i += 1;
       if (Lexer.WHITESPACE.includes(c)) continue;
@@ -323,7 +335,7 @@ class Lexer {
         res += c;
       }
     }
-    throw new SGFError("Unexpectedly hit EOF!");
+    throw new SGFError(`Unexpectedly hit EOF -- ${this.describeLocation(this.len)}!`);
   }
 
   /// checkPropertyNewline checks if c is part of a newline sequence. If it is, then see

@@ -161,14 +161,14 @@ export default function TreeView ({ treeViewModel, current, className }: Props) 
     } else
       g.saveCurrentComment(); 
     const oopsmsg = 
-      "You are replaying moves from a pasted branch that has conflicts with stones on the " +
-      "board, or replaying moves with bad properties from an SGF file.  If you clicked in " +
+      "You are replaying moves from a branch that has conflicts with stones on the " +
+      "board.  If you clicked in " +
       "the tree view, try clicking an earlier node and using arrows to advance to the move.";
     if (node!.node instanceof Move) { // It is always a Move now.
       const move = node!.node;
       if (move.row !== -1 && move.column !== -1 && ! gotoGameTreeMove(move)) {
         // move is NOT dummy move for start node (-1,-1) of game tree view, so advance to it.
-        // IF hit conflicting move location due to pasted node or rendering bad parsed node
+        // IF hit conflicting move location due to a parsed or pasted node
         // Do not go back to start, then user sees where the issue is.
         await g.message?.message(oopsmsg);
       }
@@ -190,7 +190,7 @@ export default function TreeView ({ treeViewModel, current, className }: Props) 
     let res = true;
     const path = g.getPathToMove(move);
     if (path !== g.TheEmptyMovePath) {
-      if (! g.advanceToMovePath(path)) res = false; // conflicting stone loc or bad parse node
+      if (! g.advanceToMovePath(path)) res = false; // conflicting stone loc
       // Do not update UI using move, use CurrentMove because we didn't make it to move's position.
       const curmove = g.currentMove;
       if (curmove !== null) // Game comments set above from gotoStart()

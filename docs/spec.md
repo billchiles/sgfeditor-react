@@ -230,7 +230,7 @@ Important fields:
 * identity: `row`, `column`, `color`, `isPass`, `number`
 * captures: `deadStones`
 * review markup: `comment`, `adornments`
-* parse lifecycle: `rendered`, `parsedProperties`, `parsedBadNodeMessage`
+* parse lifecycle: `rendered`, `parsedProperties`
 * edit/setup state: `isEditNode`, `addedBlackStones`, `addedWhiteStones`,
   `editDeletedStones`, `isEditNodeStone`, `editParent`
 * manifestation lifecycle: `isLifted`
@@ -268,8 +268,8 @@ Core invariant:
 
 * Once `isLifted === true`, lifted SGF properties must be read from the live `Move`,
   not from `parsedProperties`.  For game-tree moves, `rendered` implies `isLifted`.
-* `parsedBadNodeMessage` is null unless an actual interpretation error is known.  It is not
-  used for node classification.
+* Lifting has no recoverable parsed-node error result.  Actual occupied-point conflicts are
+  checked at replay time; this does not mean malformed property values cannot throw.
 
 ### 4.3 Branch invariants
 
@@ -323,6 +323,10 @@ Current design:
 
 **Parser output invariant:** When a `Move` comes **directly from the parser**, it starts with `row = Board.NoIndex`, `column = Board.NoIndex`, `color = NoColor`, **`isPass = false`**, `rendered = false`, `isLifted = false`, and `parsedProperties` set to the raw SGF props (possibly empty). The parser **does not** decide pass/non-pass.  (This matches `parseNodeToMove` setting `move.isPass = false`.)
 
+Parser syntax errors report the one-based line and column plus a zero-based UTF-16 file offset.
+The parser remains permissive about property values; root-specific interpretation and restrictions
+remain in game creation.  Source locations are not retained on Move objects for later replay.
+
 ### 5.2 Lift contract (parsed properties to Move properties)
 
 Must call `liftPropertiesToMove` before first render/replay of parsed nodes (must be called before `readyForRendering`).
@@ -334,7 +338,7 @@ It maps SGF properties into `Move` fields:
 
 It also advances the node from **Parsed** to **Lifted** state:
 
-* sets `move.isLifted = true` after lifting; subsequent lifting calls return the already lifted move unchanged
+* sets `move.isLifted = true` after lifting; each parsed move is lifted exactly once
 * removes modeled properties from `parsedProperties` as they are lifted
 * may leave `parsedProperties` containing only:
   * unknown SGF properties
@@ -342,7 +346,7 @@ It also advances the node from **Parsed** to **Lifted** state:
   * not-yet-materialized adornment payload
 * may set `parsedProperties = null` when no properties remain
 
-**Authoritative pass decision:** `liftPropertiesToMove(move, size)` computes coordinates from `B[...]` or `W[...]`. If those coordinates are empty (`""` → `NoIndex`), **it sets `move.isPass = true`**; otherwise the move becomes a normal point move with concrete `row/column` and color. 
+**Authoritative pass decision:** `liftPropertiesToMove(move)` computes coordinates from `B[...]` or `W[...]`. If those coordinates are empty (`""` → `NoIndex`), **it sets `move.isPass = true`**; otherwise the move becomes a normal point move with concrete `row/column` and color.
 
 Edit nodes also use `isPass = true` internally to represent `NoIndex` coordinates, but they are not actual passes and do not consume a turn.
 
@@ -365,14 +369,14 @@ Preconditions:
 
 * caller already ran `liftPropertiesToMove` on target move
 * board state reflects prior moves on current branch
-* must add target move to board before calling `readyForRendering` so that `checkForKill` returns accurate result
+* for a point move, place its stone before calling `readyForRendering` so that `checkForKill` returns accurate results (except when replaying over an edit-node stone)
 
 Responsibilities:
 
 * normal node: compute `deadStones` if applicable via `checkForKill`
-* edit node: materialize edit lists (`addedBlackStones`, `addedWhiteStones`, `editDeletedStones`) when setup properties remain; a null property bag requires no setup work
-* lift next/branches for future replay steps
-* mark `move.rendered = true`
+* edit node: initialize edit lists (`addedBlackStones`, `addedWhiteStones`, `editDeletedStones`) when setup properties remain; a null property bag requires no setup work
+* convert parsed adornments, and lift next/branches for future replay steps
+* mark `move.rendered = true`; readiness has no nullable result or delayed parsing warning
 
 Rendered-state hygiene:
 
@@ -1077,7 +1081,7 @@ checkDirtySave no longer relies on `lastCommand` to skip dirty save prompt in or
 
 Tree view no longer needs a registered remapper because we erased ParseNode from the code and no longer hot swap a Move for a ParseNode in the game tree.  The remapper and callback are still wired up in the code but not called.
 
-Historically, `parsedBadNodeMessage` was also a parser sentinel for nodes without B/W.  Classification now derives from the raw properties before lifting and `isEditNode` after lifting.  The field remains available for actual interpretation errors; review its remaining responsibilities separately.
+Historically, `parsedBadNodeMessage` was also a parser sentinel for nodes without B/W.  Classification now derives from the raw properties before lifting and `isEditNode` after lifting.  The field and the obsolete delayed error propagation were removed in Batch C.
 
 ### 18.2 ParsedNode terminology
 
@@ -1106,4 +1110,4 @@ avoid mixed models in active guidance.
 ## 20) Future cleanup backlog (non-blocking)
 
 * Add focused regression tests.
-* Review the remaining delayed interpretation-error contract after import validation.
+* Review setup point-list consistency during setup-node reconstruction and destination normalization.

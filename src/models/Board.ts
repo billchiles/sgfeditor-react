@@ -165,8 +165,6 @@ export class Move { //implements IMoveNext {
   isLifted: boolean;
   // Unlifted game-tree moves have a non-null raw property bag, even for an empty SGF node.
   parsedProperties: Record<string, string[]> | null;
-  // LEGACY error message carrier when lifting nodes, but no one sets this, always null now
-  parsedBadNodeMessage: string | null;
   // True for a non-root SGF node without B or W properties.  There could be no edits, comments, or
   // adornments.  Only valid if isLifted true, use isEditNodeMaybeUnrendered() if maybe parse node.
   isEditNode: boolean;
@@ -199,7 +197,6 @@ export class Move { //implements IMoveNext {
     this.rendered = true; // Assume move rendered, parsed game code sets it to false.
     this.isLifted = true; // ditto
     this.parsedProperties = null;
-    this.parsedBadNodeMessage = null;
     this.isEditNode = false;
     this.addedBlackStones = [];
     this.addedWhiteStones = [];

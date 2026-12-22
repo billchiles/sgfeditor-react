@@ -205,21 +205,10 @@ export class Game {
     if (move.color === StoneColors.White && ! move.isPass) {
       move.whiteIndex = this.nextWhiteIndex();
     }
-    // Now check if we really are branching, choosing a branch already existing, or had an issue.
+    // Now check if we really are branching or choosing a branch already existing.
     // If we're branching, makeBranchingMove handles empty board branches, first move, next/prev, etc.
     if (maybeBranching) {
-      const [retMove, hadParseErr] = this.makeBranchingMove(curMove, move);
-      if (retMove === null || hadParseErr) {
-        // NOTE, if we do not return here, ReplayMove below will report on the SGF issue, but
-        // it puts up two dialogs which feels ugly (can get error msg by using arrows to next move).
-        // Can fetch msg sometimes since we can flow through here when only some moves in
-        // branches had parse errors, but used to fully punt if any next move was bad.
-        const msg = retMove === null ? "" : (nextMoveGetMessage(retMove) ?? "");
-        await this.message?.message(
-          "You clicked where a next move exists in the game tree, but that move had bad properties " +
-          "in the SGF file.\nYou cannot play further down that branch ... " + msg);
-        if (retMove === null) return null;
-      }
+      const retMove = this.makeBranchingMove(curMove, move);
       // If retMove is move, we added a new move, so mark dirty.
       if (retMove === move) {
         this.isDirty = true;
@@ -273,70 +262,50 @@ export class Game {
   /// makeBranchingMove sets up cur_move to have more than one next move, that is, branches.  
   /// If the new move, move, is at the same location as a next move of cur_move, this function
   /// dumps move in lieu of the existing next move. This also sets up any next and prev pointers
-  /// as appropriate and updates the branches combo. This returns null if it can't return a move
-  /// This also returns if there was a parsed node rendering error to display.
+  /// as appropriate and updates the branches combo.  This returns the selected or new move.
   ///
-  private makeBranchingMove (curMove: Move | null, move: Move): [Move | null, boolean] {
-    let err = false;
+  private makeBranchingMove (curMove: Move | null, move: Move): Move {
     if (curMove === null) {
       // branching at empty board
-      const temp = this.makeBranchingMoveBranches(this.branches, this.firstMove, move);
-      // Typescript ceremony over essence, can't just set move, can't let/var all three vars
-      const [m, branches] = temp;
-      [,,err] = temp;
-      if (m === null) 
-        // pre-existing move from file, but bad parse node when rendering move
-        return [null, err]; 
+      const [m, branches] = this.makeBranchingMoveBranches(this.branches, this.firstMove, move);
       move = m;
       this.firstMove = move;
       this.branches = branches ?? null;
     } else {
-      const temp = this.makeBranchingMoveBranches(curMove.branches, curMove.next, move);
-      const [m, branches] = temp;
-      [,,err] = temp;
-      if (m === null) 
-        // pre-existing move from file, but bad parse node when rendering move
-        return [null, err]; 
+      const [m, branches] = this.makeBranchingMoveBranches(curMove.branches, curMove.next, move);
       move = m;
       curMove.next = move;
       move.previous = curMove;
       curMove.branches = branches ?? null;
     }
     //this.onChange?.(); only called from makeMove which manages return value to signal UI
-    return [move, err];
+    return move;
   }
 
   /// makeBranchingMoveBranches takes the current move's or empty board's branches, the current
   /// next move, and a move representing where the user clicked.  If there are no branches yet,
   /// then see if new_move is at the same location as next and toss new_move in this case, which
-  /// also means there are still no branches yet.  This returns null if it can't return a move,
-  /// which happens if it finds an existing move in the tree, but that move has bad parse info.
-  /// This also returns the branches in case they are new and whether there is a parsed node error
-  /// to report.
+  /// also means there are still no branches yet.  This returns the selected or new move,
+  /// and the branches (in case they are new).
   ///
   private makeBranchingMoveBranches (branches: Move[] | null, next: Move | null, newMove: Move):
-      [Move | null, Move[] | null, boolean] {
+      [Move, Move[] | null] {
     if (branches === null) {
       // We only get here when user is clicking and clicks the location of the next move (only next move)
       branches = next ? [next] : []; // Must pass non-null branches.
-      const [move, err] = this.maybeUpdateBranches(branches, newMove);
-      if (move === null) {
-        // Already move at location from file, but rendering it saw bad parsed node.
-        // Since no good move to advance to, and just created branches, return null for branches.
-        return [null, null, err];
-      }
+      const move = this.maybeUpdateBranches(branches, newMove);
       if (move === next) {
         // MaybeUpdateBranches found the location represented by new_move already has a move, move,
         // which is the same object as next because MaybeUpdateBranches found next in branches.
         // Since we just created branches, and only single next move, next, return null for branches.
-        return [next, null, err];
+        return [next, null];
       } else {
         // new_move and next are not the same, so keep branches since there are two next moves now.
-        return [move, branches, err];
+        return [move, branches];
       }
     } else {
-      const [move, err] = this.maybeUpdateBranches(branches, newMove);
-      return [move, branches, err];
+      const move = this.maybeUpdateBranches(branches, newMove);
+      return [move, branches];
     }
   }
 
@@ -344,23 +313,17 @@ export class Game {
   /// It returns a pre-existing move if the second argument represents a move at a location for which there
   /// already is a move; otherwise, this function returns the second argument as a new next
   /// move.  If this is a new next move, we add it to branches.  
-  /// This return null if it can't return a move, and it returns whether we tried to render a bad parsed node.
   ///
-  private maybeUpdateBranches (branches: Move[], move: Move): [Move | null, boolean] {
+  private maybeUpdateBranches (branches: Move[], move: Move): Move {
     debugAssert(branches !== null, "Branches can't be null.");
     const idx = branches.findIndex(m => m.row === move.row && m.column === move.column);
     if (idx !== -1) {
-      // const m = branches[idx];
-      // if (! m.rendered) {
-      //   // ERROR!!!!!!!!!! m is not on board, so doesn't pick up captured stones
-      //   return this.readyForRendering(m); // returns m if can proceed (or null) + err bool
-      // }
-      // return [m, false];
+      // Do not ready the move here since its stone is not yet on the board.
       // When we return to makeMove, we immediately call replayMove which handles readyForRendering
-      return [branches[idx], false];
+      return branches[idx];
     } else {
       branches.push(move);
-      return [move, false];
+      return move;
     }
   }
 
@@ -557,24 +520,20 @@ gotoStart (): void {
   /// marking the next move as the current move with a UI adornment, this handles replaying game
   /// moves.  The next move is always move.next, which points to the selected branch if there is
   /// more than one next move.  If the game hasn't started, or there's no next move, this signals an
-  /// error.  Returns the replayed move, or null if replay failed due to a conflicting stone or bad
-  /// parsed node.
+  /// error.  Returns the replayed move, or null if replay failed due to a conflicting stone.
   ///
   async replayMove (): Promise<Move | null> {
     const previous = this.currentMove;
     const next = previous === null ? this.firstMove : previous.next;
     debugAssert(next !== null, "Next button should be disabled if no next move.");
-    const [retMove, hadParseErr] = this.replayMoveUpdateModel(next);
+    const retMove = this.replayMoveUpdateModel(next);
     if (retMove === null) {
       // Keep the current pointer and displayed comment at the last successful position.
-      await nextMoveDisplayError(this.message!.message, next);
+      await nextMoveDisplayError(this.message!.message, next, this.size);
       return null;
     }
     this.currentMove = retMove;
     this.saveAndUpdateComments(previous, retMove);
-    if (hadParseErr) {
-      await nextMoveDisplayError(this.message!.message, retMove);
-    }
     // UI decides based on non-null return.
     return retMove;
   }
@@ -594,63 +553,51 @@ gotoStart (): void {
     let current = origin;
     let next = current === null ? this.firstMove : current.next;
     let errorMove: Move | null = null;
-    let firstWarning: Move | null = null;
     while (next !== null) {
-      const [ret, err] = this.replayMoveUpdateModel(next);
+      const ret = this.replayMoveUpdateModel(next);
       if (ret === null) {
         errorMove = next;
         break;
       }
-      // Preserve the existing warning policy for rapid navigation: report a warning on the
-      // first move from the starting board, but do not stop on a successful replay.
-      if (current === null && err) firstWarning = ret;
       current = ret;
       next = current.next;
     }
     // Replay maintains counters and turn order, including when the last node is an edit node.
-    // Publish the last successful position before displaying any error or warning dialog.
+    // Publish the last successful position before displaying an error dialog.
     if (current !== null) {
       this.currentMove = current;
       this.saveAndUpdateComments(origin, current);
       this.onChange();
       this.onTreeHighlightChange();
     }
-    if (firstWarning !== null) await nextMoveDisplayError(this.message!.message, firstWarning);
-    if (errorMove !== null) await nextMoveDisplayError(this.message!.message, errorMove);
+    if (errorMove !== null) await nextMoveDisplayError(this.message!.message, errorMove, this.size);
   }
 
 
   /// replayMoveUpdateModel updates the board model, next move color, etc., when replaying a
   /// move in the game record. This also handles rendering a move that has only been read from a
   /// file and never displayed in the UI. Rendering here just means its state will be as if it had
-  /// been rendered before. We must setup branches to Move objects, and make sure the next Move
-  /// object is created and marked unrendered so that code elsewhere that checks move.next will
-  /// know there's a next move. This returns null if there is an issue replaying the move, and it
-  /// returns a bool whether to display an error msg due to a bad parsed node. The move obj returned
-  /// is the arg obj.
+  /// been rendered before.  We must lift the next Move or all branch heads so that code elsewhere
+  /// can use their modeled properties.  This returns null if a point is occupied by a conflicting
+  /// stone.  Otherwise the move obj returned is the arg obj.
   ///
-  private replayMoveUpdateModel (move: Move): [Move | null, boolean] {
+  private replayMoveUpdateModel (move: Move): Move | null {
     // Edit/setup nodes do not place a move stone and do not change nextColor or moveCount.
     if (move.isEditNode) {
-      let hadParseErr = false;
       if (! move.rendered) {
         // Note, readyForRendering won't gather captures because no stone placed for checkForKill()
-        const [retMove, err] = this.readyForRendering(move);
-        if (retMove === null) return [null, err];
-        hadParseErr = err;
+        this.readyForRendering(move);
       }
       this.applyEditNodeToBoard(move);
-      return [move, hadParseErr];
+      return move;
     }
     // Handling normal move (but it could be on a pasted branch and still have issues)
-    let cleanup = false;
     let conflictWithEditStone = false;
     if (! move.isPass) {
       // Normally there won't be a stone in place because we verify as we go that board locations are
       // empty, but if we're replaying a branch that was pasted, it may have a move that conflicts.
       if (! this.board.hasStone(move.row, move.column)) {
         this.board.addStone(move);
-        cleanup = true;
       } else {
         // If an edit node placed a stone here, keep that stone on the board and still allow
         // replaying the move in the tree, but we ignore if the edit stone is the same color.
@@ -658,23 +605,15 @@ gotoStart (): void {
         if (existing !== null && existing.isEditNodeStone) {
           conflictWithEditStone = true;
         } else {
-          return [null, false]; // Error situation with no error message from here.
+          return null; // Caller reports the conflicting board location.
         }
       }
     }
     // We've added a stone for move or ignored due to a conflicting stone, now check if first time
     // we've seen this move and need to ready it for rendering.
-    let hadParseErr = false;
     if (! move.rendered) {
       // Move just has parsedProperties and has never been displayed.
-      const [retMove, err] = this.readyForRendering(move);
-      if (retMove === null) { // Issue with parsed node, cannot go forward.
-        // Current move comes back if some branches had bad parsed nodes, but good moves existed.
-        // Now that we support AB/AW/AE nodes, "bad parsed nodes" may no longer normally exist.
-        if (cleanup) this.board.removeStone(move);
-        return [null, err]; // There was an error, and we found an error msg.
-      }
-      hadParseErr = err;
+      this.readyForRendering(move);
     }
     // Ensure parsed (or legacy) white moves get a variant when first displayed.
     if (move.whiteIndex < 0 && move.color === StoneColors.White && ! move.isPass) {
@@ -688,7 +627,7 @@ gotoStart (): void {
       for (const m of move.deadStones) this.board.removeStone(m);
       this.updatePrisoners(move.color, move.deadStones.length);
     }
-    return [move, hadParseErr];
+    return move;
   } //replayMoveUpdateModel()
 
   makeWhiteEditStone (stone: Move, parent: Move | null): Move {
@@ -770,17 +709,16 @@ gotoStart (): void {
   /// Moves from parsed nodes need to be lifted from parsed properties when their previous move is 
   /// actually displayed (being readied) on the board so that there is a next Move object in the 
   /// game tree with its object properties filled in for consistency with the rest of model. 
-  /// Getting ready to be displayed includes calculating captured lists, lifting properties for 
-  /// their next branches and moves. This function makes the moves completely ready for display. 
-  /// This returns (same) move if we can advance the display, but this also returns error info if 
-  /// there was an error with parsed properties.
+  /// Getting ready to be displayed includes calculating captured lists or initializing edit stone
+  /// lists, converting adornments, and lifting properties for the next move or its branches.
+  /// This function makes the move completely ready for display.
   ///
   /// Callers must ensure calling liftPropertiesToMove on move before calling readyForRendering, and
-  /// callers must add move to the board and handle cleaning it up if this returns null.
+  /// callers must place the stone for a point move (unless replaying over an edit-node stone).
   ///
-  private readyForRendering (move: Move): [Move | null, boolean] {
+  private readyForRendering (move: Move): void {
     debugAssert(move.isLifted && ! move.rendered,
-                "Only call readyForRendering on unrendered moves after liftPropetiesToMove().");
+                "Only call readyForRendering on unrendered moves after liftPropertiesToMove().");
     if (move.isEditNode) { // isEditNode has been lifted from properties though move is unrendered
       // Initialize edit node stone lists from parsed properties.
       // IMPORTANT: make AB/AW Move objects, but don't add them to the board before doing deletions.
@@ -789,14 +727,9 @@ gotoStart (): void {
       this.checkForKill(move); // collects any move.deadStones
     }
     // Now lift parsed properties of any branches/next nodes.
-    let hadErr = false;
-    let oneGood = false; 
     if (move.branches !== null) {
       for (const m of move.branches) {
-        hadErr = liftPropertiesToMove(m, this.board.size) === null;
-        // No longer return if had error.  Some branches are viewable, but signal to callers had err.
-        if (hadErr) continue;   
-        oneGood = true;
+        liftPropertiesToMove(m);
         // Move numbering now happens right after parsing in setupFirstParsedMove. This is just some
         // integrity and model checking against previous model for managing move numbers.
         // For normal move nodes, next move number is current move number + 1.  Because m is one
@@ -806,23 +739,16 @@ gotoStart (): void {
         debugAssert(m.isEditNode ? m.number === 0 : m.number === expectedNumber,
                     `readyForRendering move numbering mismatch. expected ${expectedNumber}, got ${m.number}`);
       }
-      if (!oneGood) return [null, true];
     } else if (move.next !== null) {
-      if (liftPropertiesToMove(move.next, this.board.size) === null) {
-        return [null, true];
-      }
-      oneGood = true;
+      liftPropertiesToMove(move.next);
       const expectedNumber = this.moveCount + (move.isEditNode ? 1 : 2);
       debugAssert(move.next.isEditNode ? move.next.number === 0 : move.next.number === expectedNumber,
                   `readyForRendering move numbering mismatch. expected ${expectedNumber}, ` +
                   `got ${move.next.number}`);
-    } else {
-      oneGood = true; // no branches, no next move to render, good to go
     }
     this.readyUnrenderedAdornments(move);
     // move.number = this.moveCount + 1;
     move.rendered = true;
-    return [oneGood ? move : null, hadErr];
   } // readyForRendering()
 
   /// readyUnrenderedEditNode is just a helper for readyForRendering.  It fills in move's edit node
@@ -1606,9 +1532,7 @@ readyUnrenderedAdornments (move: Move): void {
       this.setCurrentBranch(0);
     }
     let curMove = this.firstMove!; // Set after possible call to SetCurrentBranch.
-    // Ignore errors lifting successor nodes if the current move replayed successfully.
-    // The board and game counters have already advanced in that case.
-    if (this.replayMoveUpdateModel(curMove)[0] === null) return false;
+    if (this.replayMoveUpdateModel(curMove) === null) return false;
     this.currentMove = curMove;
     let next = curMove.next;
     // Walk to last move on path ...
@@ -1620,8 +1544,8 @@ readyUnrenderedAdornments (move: Move): void {
           this.setCurrentBranch(0);
           next = curMove.next; // Update next, now that curMove is updated.
         }
-        if (this.replayMoveUpdateModel(next!)[0] === null) {
-          // had issue with rendering parsed node or conflicting location for pasted move
+        if (this.replayMoveUpdateModel(next!) === null) {
+          // Conflicting board location.
           return false;
         }
         curMove = next!;
@@ -1635,7 +1559,7 @@ readyUnrenderedAdornments (move: Move): void {
                   "Move path does not match game's tree.");
       this.setCurrentBranch(branch);
       next = curMove.next; // Update next, now that curMove is updated.
-      if (this.replayMoveUpdateModel(next!)[0] === null)
+      if (this.replayMoveUpdateModel(next!) === null)
         return false;
       curMove = next!; // until we get to the end, there is always a next
       this.currentMove = curMove;
@@ -1858,29 +1782,20 @@ readyUnrenderedAdornments (move: Move): void {
     // false = no flipped coordinates 
     const head = genParserOutputMoves(other._cutMove!, this.board.size);
     // head is pasted after a current move, so ready it for rendering as a next move
-    if (liftPropertiesToMove(head, this.size) === null) { // must call this before readying
-      await nextMoveDisplayError(other.message!.message, head);
-      return null;
-    }
+    liftPropertiesToMove(head); // Must call this before readying.
     if (! head.isEditNodeMaybeUnrendered()) head.number = this.moveCount + 1;
     head.treeDepth = this.currentMove === null ? 1 : this.currentMove.treeDepth + 1;
     renumberMoves(head, head.isEditNodeMaybeUnrendered() ? this.moveCount : null);
     if (! head.isEditNodeMaybeUnrendered() && ! head.isPass) {
       this.board.addStone(head); // Must add before calling readyForRendering which calls checkForKill
     }
-    const [resmove, err] = this.readyForRendering(head);
-    if (resmove === null || err) { // Issue with parsed properties, cannot go forward.
-      const msg = resmove !== null ? nextMoveGetMessage(resmove as Move) : "";
-      await this.message?.message(
-        "You pasted a move that had conflicts in the current game or nodes \nwith bad properties " +
-        "in the SGF file.\nYou cannot play further down that branch... " + msg );
+    try {
+      this.readyForRendering(head);
+    } finally {
+      // Always remove the temporary placement, even if rendering preparation throws.
       if (! head.isEditNodeMaybeUnrendered() && ! head.isPass) {
         this.board.removeStone(head); // Gets added by pasteMoveOtherGame via pasteMoveInsert
       }
-      if (resmove === null) return null;
-    }
-    if (! head.isEditNodeMaybeUnrendered() && ! head.isPass) {
-      this.board.removeStone(head); // Gets added by pasteMoveOtherGame via pasteMoveInsert
     }
     return head;
   }
@@ -2129,7 +2044,7 @@ function createGameFromParsedAW(props: Record<string, string[]>): Move[] {
 /// (or first branch's first move), not a fake first parsed artifact to hold game properties.
 /// 
 ///
-function setupFirstParsedMove (g : Game, move : Move) : Move | null {
+function setupFirstParsedMove (g : Game, move : Move) : Move {
   if ("B" in g.parsedGame!.properties || "W" in g.parsedGame!.properties)
     throw new SGFError ("Unexpected move in root parsed node.");
   if ("PL" in g.parsedGame!.properties)
@@ -2139,10 +2054,7 @@ function setupFirstParsedMove (g : Game, move : Move) : Move | null {
     // Game starts with branches; build Move objects for each branch head.
     // const moves: Move[] = [];
     for (const mv of g.parsedGame!.branches) { 
-      if (liftPropertiesToMove(mv, g.size) === null) {
-        debugAssert(mv.parsedBadNodeMessage !== null, "liftPropertiesToMove returned null without a message?!");
-        throw new SGFError(mv.parsedBadNodeMessage);
-      }
+      liftPropertiesToMove(mv);
       // Note, do not incr g.move_count since first move has not been rendered,
       // so if user clicks on the board, that should be number 1 too.
       if (! mv.isEditNode) mv.number = g.moveCount + 1;
@@ -2154,11 +2066,7 @@ function setupFirstParsedMove (g : Game, move : Move) : Move | null {
     debugAssert(g.branches[0] === move, "What?!  How did parsed moves not set next to branches[0]"); 
   } else {
     if (move !== null) {
-      if (liftPropertiesToMove(move, g.size) === null) {
-        debugAssert(move.parsedBadNodeMessage !== null, 
-                    "liftPropertiesToMove returned null without a message?!");
-        throw new SGFError(move.parsedBadNodeMessage);
-      }
+      liftPropertiesToMove(move);
       // Note, do not incr g.move_count since first move has not been rendered,
       // so if user clicks, that should be number 1 too.
       if (! move.isEditNode) move.number = g.moveCount + 1;
@@ -2188,13 +2096,11 @@ export function createGame (size : number, handicap : number, komi : string,
 
 /// liftPropertiesToMove initializes a parsed move's properties, coordinates, color, and comment.  A
 /// node without B or W is an edit node, including empty and annotation-only nodes.  Later
-/// readyForRendering fills in other Move properties (AB, AW, AE, captured stones, etc).  The size
-/// parameter and nullable return contract are retained pending review of delayed interpretation
-/// errors.
+/// readyForRendering fills in other Move properties (AB, AW, AE, captured stones, etc).  Call
+/// this only once per parsed or parser-style Move, before readyForRendering.
 ///
-export function liftPropertiesToMove (move: Move, _size : number) : Move | null {
-  // Excessive defensive code, not intended optimization.
-  if (move.isLifted) return move;
+export function liftPropertiesToMove (move: Move): void {
+  debugAssert(! move.isLifted, "Can only lift a move once.");
   debugAssert(move.parsedProperties !== null, "Unlifted move should still have parsedProperties.");
   if ("B" in move.parsedProperties!) {
     move.color = StoneColors.Black;
@@ -2225,60 +2131,21 @@ export function liftPropertiesToMove (move: Move, _size : number) : Move | null 
   if (Object.keys(move.parsedProperties!).length === 0)
     move.parsedProperties = null;
   move.isLifted = true;
-  return move;
 } //liftPropertiesToMove()
 
 ///
-//// Next Move Error Display (somewhat LEGACY after Edit Node Implementation)
+//// Next Move Error Display
 ///
 
-/// NextMoveDisplayError figures out the error msg for the user when trying to replay
-/// or render next moves.  It gives a general message if there is nothing specific.
+/// nextMoveDisplayError reports the move whose location is occupied during replay.  Size is
+/// the board size, for converting the move's row to the displayed coordinate.
 ///
 async function nextMoveDisplayError (callback: (msg: string) => Promise<void> | void,
-                                     move: Move): Promise<void> {
-  const msg = nextMoveGetMessage(move);
-  if (msg !== null) {
-    await callback(msg);
-  } else {
-    await callback(
-      "You are likely replaying moves from a pasted branch that have conflicts " +
-      "with stones on the board, or you encountered a node with bad properties " +
-      "from an SGF file."
-    );
-  }
-}
-
-/// nextMoveGetMessage digs into move and next moves to see if rendering parse nodes put
-/// an error msg into one of these nodes, then returns the string or null.
-///
-export function nextMoveGetMessage (move: Move): string | null {
-  if (move.parsedBadNodeMessage !== null) return move.parsedBadNodeMessage;
-  // Check branches, maybe one of them has an erroneous situation.
-  if (move.branches) {
-    for (const n of move.branches) {
-      if (n.parsedBadNodeMessage !== null) {
-        return "Rendering next move's branch nodes ...\n" + n.parsedBadNodeMessage;
-      }
-    }
-  }
-  // It is hard to know if it is move, next move, or branches that have the bad msg,
-  // so search heuristically, assuming first found is the one since it is likely the culprit.
-  const mnext = move.next;
-  if (mnext !== null) {
-    if (mnext.parsedBadNodeMessage !== null) {
-      return "Rendering the next move's next move ...\n" + mnext.parsedBadNodeMessage;
-    }
-    if (mnext.branches !== null) {
-      for (const n of mnext.branches) {
-        if (n.parsedBadNodeMessage !== null) {
-          return "Rendering the next move's next move's branches ...\n" + n.parsedBadNodeMessage;
-        }
-      }
-    }
-  }
-
-  return null;
+                                     move: Move, size: number): Promise<void> {
+  const col = modelCoordinateToDisplayLetter(move.column);
+  const row = size + 1 - move.row;
+  await callback(`Cannot replay move ${move.number} (${move.color}) at ${col}${row}: ` +
+                 "there is already a stone on the board at that location.");
 }
 
 ///

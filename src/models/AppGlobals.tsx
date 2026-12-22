@@ -1358,8 +1358,11 @@ async function getFileGameCheckingAutoSave
 } // getFileGameCheckingAutoSave()
 
 /// parseAndCreateGame
-/// Callers must be prepared for throw due to parsing and fileHandle/data mishap, but
-/// createGameFromParsedGame doesn't throw after calling createGame (and setting current game).
+/// Callers must be prepared for throws due to parsing and fileHandle/data mishap.
+/// createGameFromParsedGame can also throw after calling createGame (and setting current game).
+/// Errors before publishing a new game leave the existing game model intact.  After
+/// publication, callers need to discard the partially initialized game on failure.
+/// doOpenGetFileGame uses setLastCreatedGame to track the game for that cleanup.
 /// Takes curgame for messaging callbacks.
 ///
 async function parseAndCreateGame (fileHandle: unknown, filename: string, fileBridge: FileBridge,  
