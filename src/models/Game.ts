@@ -1062,11 +1062,19 @@ readyUnrenderedAdornments (move: Move): void {
       // CIRCLESvsSTONES: Assign white stone display variant for newly created user moves.
       this.makeWhiteEditStone(stone, editMove);
     } else {
+      // Black additions need the same ownership information as white additions so later edit
+      // actions can distinguish them from stones that were on the board before this edit node.
+      stone.isEditNodeStone = true;
+      stone.editParent = editMove;
       editMove.addedBlackStones.push(stone);
     }
     // Add stone and apply captures/illegality checks similar to makeMove, but do not update prisoners.
     this.board.addStone(stone);
-    const captured = this.checkForKill(stone); // populates stone.deadStones
+    const previousDeadStones = stone.deadStones;
+    const captured = this.checkForKill(stone);
+    // Restoring a deleted stone must not overwrite captures computed in its original context.
+    // Those references may still be needed when unwinding the move that placed the stone.
+    if (stone === match) stone.deadStones = previousDeadStones;
     const noLiberty = ! this.findLiberty(stone.row, stone.column, stone.color);
     if (captured.length === 0 && noLiberty) {
       // Added stone filled last liberty of a group.  Revert.

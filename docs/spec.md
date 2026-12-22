@@ -459,7 +459,7 @@ Neither replay nor unwind of an edit node changes `moveCount`, `nextColor` or pr
 
 * most commands, including navigation commands, exit edit mode first
 * navigating to an edit node does not auto-enter edit mode
-* Home restores the starting-board turn convention: white setup stones imply Black to play; otherwise black setup or a handicap implies White; otherwise Black.  Empty setup arrays alone do not change the color.
+* The constructor, Home, normal unwind to a position before the first played move, and interactive starting-board edits use the same starting-board turn convention: white setup stones imply Black to play; otherwise black setup or a handicap implies White; otherwise Black.  Empty setup arrays alone do not change the color.
 * End relies on replay to maintain move count and turn.  Tree paths use `treeDepth` rather than played-move number; a failed path leaves the model at the last successfully replayed node, whose comment the tree view displays.
 * New interactive edit nodes have depth one greater than their parent.  Pasted subtrees are renumbered from the destination game count, with zero for edit nodes and consecutive numbers for B/W nodes; depth counts every node.
 
@@ -507,6 +507,8 @@ Ordering is critical for correctness when an edit node removes and re-adds at ov
 In edit mode:
 
 * empty click -> add stone (black default, shift for white)
+  * a new black or white stone records the current edit node as its owner
+  * if a matching pre-existing stone was deleted during this edit node, restore the original Move object and remove it from `editDeletedStones`.  Preserve its original `deadStones` list while checking captures in the edit context, so unwinding the original played move still restores its captures.
 * occupied click:
   * if added by this edit node -> remove from added list
   * otherwise -> remove and record in `editDeletedStones`
