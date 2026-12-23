@@ -126,7 +126,7 @@ function AppContent({
       />
       {/* Go Board */}
       <div className={styles.leftPane}>
-        <GoBoard responsive useStonesAndGrain /> {/* CIRCLESvsSTONES */}
+        <GoBoard responsive useStonesAndGrain /> 
       </div>
 
       {/* RIGHT: Sidebar */}

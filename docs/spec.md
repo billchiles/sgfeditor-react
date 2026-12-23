@@ -374,9 +374,20 @@ Preconditions:
 Responsibilities:
 
 * normal node: compute `deadStones` if applicable via `checkForKill`
-* edit node: initialize edit lists (`addedBlackStones`, `addedWhiteStones`, `editDeletedStones`) when setup properties remain; a null property bag requires no setup work
+* edit node: interpret AB/AW/AE as requested final point contents and initialize the effective
+  edit lists (`addedBlackStones`, `addedWhiteStones`, `editDeletedStones`) against the parent
+  board; consume the setup properties without changing the board.  A null property bag
+  requires no setup work.
 * convert parsed adornments, and lift next/branches for future replay steps
-* mark `move.rendered = true`; readiness has no nullable result or delayed parsing warning
+* mark `move.rendered = true`; readiness has no nullable result or delayed parsing error.
+* For parsed setup, check duplicate/conflicting row and column indexes after existing coordinate
+  conversion.  Keep one request per point, preferring AW over AB over AE for contradictory
+  directives (permissive SGFEditor recovery, not an SGF ordering rule).  Prepend a warning listing
+  ignored directives to the node comment and mark the game dirty.  No warning for legitimate
+  redundant setup requests or replacements.
+* Explain otherwise unsupported edit nodes in their editable comment while preserving unknown
+  properties and existing user commentary.  Generated comments use CRLF and set dirty only
+  when text is added; truly empty nodes need no explanation.
 
 Rendered-state hygiene:
 
@@ -407,6 +418,12 @@ Node writing rules:
 
 * normal move -> `B` or `W`
 * edit node -> `AB`/`AW`/`AE` as applicable, remove any `B`/`W`.  Preserve the node even if its property bag is empty; do not invent a pass or prune it.
+* SGF FF[4] setup directives describe final point contents.  For rendered edit nodes, AB/AW
+  describe added stones and AE describes deletions (including interactive edit captures of
+  pre-existing stones) **except at points also receiving an addition**.  AB/AW overwrite the
+  point, so emitting AE at a replacement point would be invalid.  Preserve the original
+  deleted Move in the model for unwind; only omit its coordinate from the print/snapshot AE list.
+  Setup properties still held by unrendered nodes are preserved as parsed.
 * include comments/adornments per runtime state
 
 Cross-game paste contract:
@@ -439,6 +456,9 @@ Root setup contract:
 
 * do not place a normal move stone
 * do not change `moveCount` or `nextColor`
+* On first readiness and on subsequent forward replay, normalize the effective lists against
+  the parent board before applying the delta.  An earlier edit or pasted subtree can change
+  the board context even if the node was already rendered.
 * apply edit node board delta in strict order:
   1) deletions first -- finesses case where user removed pre-existing stone and added different color stone
   2) additions second
@@ -483,7 +503,13 @@ Neither replay nor unwind of an edit node changes `moveCount`, `nextColor` or pr
   * `isEditNodeStone = true`
   * `editParent = <edit node>` (null if edit node is root board node / Game object)
 * Root setup edits are not edit nodes; root-added stones have `editParent = null`.
-* `move.editDeletedStones` stores pre-existing stones removed by edit actions/captures.
+* `move.editDeletedStones` stores pre-existing stones removed by edit actions/captures, using
+  the exact actual board Move references needed for unwind.
+* The three effective edit lists describe net changes relative to the current parent board,
+  not an immutable recipe of past clicks or setup properties.  On forward replay in a changed
+  context they may lose redundant entries, retain existing same-color parent stones, or replace
+  the old deletion reference with the new actual occupant.  A discarded redundant request
+  need not reappear after a subsequent change in context.
 * `move.deadStones` remains for normal move captures, not edit-node bookkeeping.
 * Edit nodes do not consume turn order:
   * they do **not** increment `moveCount`
@@ -494,8 +520,13 @@ Neither replay nor unwind of an edit node changes `moveCount`, `nextColor` or pr
 Ordering is critical for correctness when an edit node removes and re-adds at overlapping points.
 
 * Replay/apply edit node:
-  1. Process deletions (`AE` + captured pre-existing stones)
-  2. Process additions (`AB` / `AW`)
+  1. Before changing the board, normalize each requested point to the net effective change.
+     A replacement's addition describes the desired color; its deletion is an undo reference,
+     not a separate request for an empty point.  If the parent already has that color, drop
+     both entries and retain the parent object.  Missing deletions are dropped, and occupied
+     points being removed or replaced record their actual occupant.
+  2. Process effective deletions (including captured pre-existing stones).
+  3. Process effective additions.
 * Unwind edit node:
   1. Remove added stones first
   2. Restore deleted stones after
@@ -521,6 +552,14 @@ In edit mode:
   * captured pre-existing stones -> append to `editDeletedStones`
 * illegal no-liberty-without-capture add is illegal with user message
 * prisoner counts do not change in edit mode
+
+Parsed and pasted setup directives follow SGF FF[4] (https://red-bean.com/sgf/properties.html):
+AB/AW overwrite points and AE clears them, without calculating captures or applying liberty
+checks.  Interactive editing can cause captures, and those effective removals are serialized
+as AE unless replaced at the same point.  A pasted edit node may have different effective
+changes in its new parent context, including no-op requests or positions with no-liberty
+groups; this is not an input error.  There is no need for separate capture provenance or a
+persistent original setup recipe.
 
 ### 7.6 Tree rendering
 

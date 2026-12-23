@@ -114,10 +114,9 @@ export default function TreeView ({ treeViewModel, current, className }: Props) 
   }, [app, treeViewMoveMap]);
   // UI-side “TreeNodeForMove”: Given a Move, return its TreeViewNode.
   const lookupMoveOrRemap = React.useCallback((key: Move): TreeViewNode | null => {
-    let n = treeViewMoveMap.get(key) ?? null;
-    if (n) return n;
-    debugAssert(true, "lookupMoveOrRemap should always find Move in the map")
-    return null;
+    const n = treeViewMoveMap.get(key);
+    debugAssert(n !== undefined, "Current Move should always be present in the tree map.");
+    return n;
   }, [treeViewMoveMap]);  
 
   const scrollRef = React.useRef<HTMLDivElement>(null);

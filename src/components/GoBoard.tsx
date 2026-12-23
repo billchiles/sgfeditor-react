@@ -7,7 +7,6 @@ import { CommandTypes, GameContext, focusOnRoot } from "../models/AppGlobals";
 import { debugAssert } from "../debug-assert";
 
 /// Stone art (bundled by Vite). These are used as textures for <image/> in the SVG for white stones.
-/// CIRCLESvsSTONES
 import blackStoneImg from "../assets/black-stone.png";
 import whiteStone0 from "../assets/white-stone-1.png";
 import whiteStone1 from "../assets/white-stone-2.png";
@@ -21,27 +20,26 @@ const WHITE_STONE_IMAGES = [whiteStone0, whiteStone1, whiteStone2, whiteStone3, 
 /// meaningless to pass these in, even 19x19 size should be defaulted for a default lanunch board.
 ///
 export interface GoBoardProps {
-  useStonesAndGrain?: boolean; // CIRCLESvsSTONES
+  useStonesAndGrain?: boolean; 
   responsive?: boolean;  
 }
 
 const LINE_THICKNESS = 1.5;
 const HOSHI_RADIUS = 3;
-const STONE_OUTLINE = 0.75; // CIRCLESvsSTONES: stroke width around circles so they appear crisp
+const STONE_OUTLINE = 0.75; // stroke width around circles so they appear crisp
 
 // Coordinate letters skip "I" for readabily and usability on the Go board.
 const LABEL_LETTERS = "ABCDEFGHJKLMNOPQRSTUVWXYZ".split("");
 
-// GPT5 generated this, not sure why not use #000000 and #FFFFFF, so will keep for a while.
-// CIRCLESvsSTONES
+// GPT5 suggested this, not sure why not use #000000 and #FFFFFF, so will keep for a while.
 const stoneFill = (c: StoneColor) => (c === StoneColors.Black ? "#111" : "#f2f2f2");
 
 
 /// GoBoard -- Big Entry Point to render board
 /// responsive is explicitly supplied as true and is always true.  Can set to false if need fixed
-/// display and no resizing or whatnot while testing or debugging.
-/// CIRCLESvsSTONES: useStonesAndGrain is explicitly supplied as true, but we can flip back to
-/// simple circles if we need to for some testing or debugging.
+/// display and no resizing or whatnot while testing or debugging.  useStonesAndGrain is explicitly
+/// supplied as true, but we can flip back to simple circles if we need to for some testing or
+/// debugging.
 ///
 export default function GoBoard({ responsive = true, useStonesAndGrain = true}: GoBoardProps) {
   const boardSize = DEFAULT_BOARD_SIZE;
@@ -87,7 +85,7 @@ export default function GoBoard({ responsive = true, useStonesAndGrain = true}: 
     const sizePx = side;
     const inner = Math.max(0, sizePx - padding * 2);
     const effCell = inner / (boardSize - 1);
-    let radius = effCell / 2; // CIRCLESvsSTONES
+    let radius = effCell / 2; 
     if (! useStonesAndGrain) radius = effCell / 2 - STONE_OUTLINE; // tagential adjacency
     // const radius = effCell / 2; // - STONE_OUTLINE; // tangential adjacency
     // end responsive and square new code
@@ -303,7 +301,7 @@ export default function GoBoard({ responsive = true, useStonesAndGrain = true}: 
           // but graphics is X goes across, Y goes down.
           const cx = boardToPx.xs[x]; 
           const cy = boardToPx.ys[y];
-          if (! useStonesAndGrain) { // CIRCLESvsSTONES
+          if (! useStonesAndGrain) { 
           // Simple black and white cirlces for stones...
             circles.push(
               <circle key={`stone-${row}-${col}`} cx={cx} cy={cy} r={geom.radius} 
@@ -446,7 +444,6 @@ export default function GoBoard({ responsive = true, useStonesAndGrain = true}: 
   // Now render ...
   return (
     <div className={styles.boardWrap} ref={wrapRef}>
-      {/* <div className={styles.boardSurface}> CIRCLESvsSTONES */}
       <div className={`${styles.boardSurface} 
                        ${useStonesAndGrain ? styles.boardSurfaceWood : styles.boardSurfacePlain}`}>
       <svg
@@ -461,8 +458,6 @@ export default function GoBoard({ responsive = true, useStonesAndGrain = true}: 
         aria-label="Go board"
       >
         {/* Wooden background */}
-        {/* <rect x={0} y={0} width={geom.sizePx} height={geom.sizePx} fill="#D8B384" /> */}
-        {/* CIRCLESvsSTONES commented out previous line, added next, later added switch in css*/}
         <rect x={0} y={0} width={geom.sizePx} height={geom.sizePx} fill="transparent" />
         {renderGrid()}
         {renderHoshi()}

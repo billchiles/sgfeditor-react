@@ -10,6 +10,16 @@ import { SGFError } from './sgfparser';
 
 export const DEFAULT_BOARD_SIZE = 19;
 
+/// Temporary setup request for one point, not part of the Move's stored state.  NoColor requests
+/// an empty point.  For replay of a rendered edit node, addedStone is the existing addition object
+/// that we can reuse if the parent board still needs that addition.
+type EditStoneRequest = {
+  row: number;
+  column: number;
+  color: StoneColor;
+  addedStone: Move | null;
+};
+
 ///
 //// Game
 ///
@@ -201,7 +211,7 @@ export class Game {
       await this.message?.message("KO !!  Can't take back the ko.");
       return null;
     }
-    // CIRCLESvsSTONES: Assign white stone display variant for newly created user moves.
+    // Assign white stone display variant for newly created user moves.
     if (move.color === StoneColors.White && ! move.isPass) {
       move.whiteIndex = this.nextWhiteIndex();
     }
@@ -585,8 +595,12 @@ gotoStart (): void {
     // Edit/setup nodes do not place a move stone and do not change nextColor or moveCount.
     if (move.isEditNode) {
       if (! move.rendered) {
-        // Note, readyForRendering won't gather captures because no stone placed for checkForKill()
+        // Parsed setup directives establish a board position, without calculating captures.
+        // readyForRendering() therefore skips checkForKill() for edit nodes.
         this.readyForRendering(move);
+      } else {
+        // An earlier edit (or paste) may have changed the parent board since we last rendered.
+        this.normalizeRenderedEditNode(move);
       }
       this.applyEditNodeToBoard(move);
       return move;
@@ -633,7 +647,7 @@ gotoStart (): void {
   makeWhiteEditStone (stone: Move, parent: Move | null): Move {
     stone.isEditNodeStone = true;
     stone.editParent = parent;
-    // CIRCLESvsSTONES: Assign white stone display variant for newly created user moves.
+    // Assign white stone display variant for newly created user moves.
     stone.whiteIndex = this.nextWhiteIndex();
     if (parent === null) {
       if (this.allWhiteMoves === null) this.allWhiteMoves = [];
@@ -643,65 +657,57 @@ gotoStart (): void {
     return stone;
   }
 
-  private static readonly WHITE_STONE_PNG_COUNT = 5; // any given build has a fixed number of white .png files
+  // any given build has a fixed number of white .png files, 5 for now
+  private static readonly WHITE_STONE_PNG_COUNT = 5; 
   previousWhiteIndex = -1;
-  /// nextWhiteIndex returns a deterministic pseudo-random index in [0, count).
-  /// This uses randomSeedCounter as a monotonic counter seeded randomly per game.
-  /// Public because called by Game helpers not in class.
+  /// nextWhiteIndex returns a deterministic pseudo-random index in [0, count).  This uses
+  /// randomSeedCounter as a monotonic counter seeded randomly per game.  Public because called by
+  /// Game helpers not in class.
   ///
   nextWhiteIndex () : number { 
     this.randomSeedCounter = (this.randomSeedCounter + 1) >>> 0; //>>> 0 idiom forces unsigned 32bit
     const mixed = mix32(this.randomSeedCounter);
     let res = mixed % Game.WHITE_STONE_PNG_COUNT
-    if (res === this.previousWhiteIndex) res += 1;
+    if (res === this.previousWhiteIndex)
+      res = (res + 1) % Game.WHITE_STONE_PNG_COUNT;
     this.previousWhiteIndex = res;
     return res;
   }
 
 
-  /// applyEditNodeToBoard applies an edit/setup node's stone changes to the board model.
-  /// This is called every time we replay to an edit node.  When the node is first rendered
-  /// from parsedProperties, readyForRendering initializes the node's added/deleted lists.
+  /// applyEditNodeToBoard applies an edit/setup node's effective stone changes to the board model.
+  /// The caller must first initialize or normalize the lists against the current parent board, so
+  /// every reply (parsed or fully manifested move) must call normalizeRenderedEditNode() first.
   ///
   private applyEditNodeToBoard (move: Move): void {
     debugAssert(move.isEditNode, "applyEditNodeToBoard requires an edit node.");
-    // Remove stones this edit node deleted (these were restored on unwind).
-    // Delete stones first on replay to avoid an edit move session where the user removed a black
-    // stone and then clicked to add a white stones (which doesn't remove the pre-existing move from
-    // editDeletedStones).  We don't want to first add the white stone, then remove a stone from
-    // that location.
-    for (const m of move.editDeletedStones) {
-      if (this.board.hasStone(m.row, m.column)) {
-        this.board.removeStone(m);
-      }
-    }
-    // Add stones this edit node added.
-    for (const m of move.addedBlackStones) {
-      if (this.board.hasStone(m.row, m.column)) {
-        const existing = this.board.moveAt(m.row, m.column);
-        if (existing !== null && existing !== m) {
-          // This only happens if the user pastes an edit node after moves that weren't on the board
-          // when the user made the edit node.
-          this.board.removeStone(existing);
-          if (! move.editDeletedStones.includes(existing))
-            move.editDeletedStones.push(existing);
-        }
-      }
-      this.board.addStone(m);
-    }
-    for (const m of move.addedWhiteStones) {
-      if (this.board.hasStone(m.row, m.column)) {
-        const existing = this.board.moveAt(m.row, m.column);
-        if (existing !== null && existing !== m) {
-          // This only happens if the user pastes an edit node after moves that weren't on the board
-          // when the user made the edit node.
-          this.board.removeStone(existing);
-          if (! move.editDeletedStones.includes(existing))
-            move.editDeletedStones.push(existing);
-        }
-      }
-      this.board.addStone(m);
-    }
+    // Delete stones first on replay to handle an edit move session where the user, for example,
+    // removed a black stone and then clicked to add a white stone at the same location.  Unwind
+    // uses the inverse order so it removes the white stone before restoring the exact original
+    // black Move.
+    for (const m of move.editDeletedStones) this.board.removeStone(m);
+    for (const m of move.addedBlackStones) this.board.addStone(m);
+    for (const m of move.addedWhiteStones) this.board.addStone(m);
+  }
+
+  /// normalizeRenderedEditNode treats the existing effective lists as requests for final board
+  /// contents, just as we interpret parsed AB/AW/AE.  The lists may be stale after editing an
+  /// earlier position or pasting a subtree, so recompute the effective changes and undo references
+  /// before replay.  This does not change the board.
+  ///
+  private normalizeRenderedEditNode (move: Move): void {
+    const requests = new Map<string, EditStoneRequest>();
+    for (const m of move.editDeletedStones)
+      requests.set(`${m.row},${m.column}`, 
+                   {row: m.row, column: m.column, color: StoneColors.NoColor, addedStone: null});
+    // Gather additions next so they supersede deletion requests at the same point.  When both lists
+    // contain the same point, the addition specifies the desired stone, and the deletion reflects a
+    // previous replacement.  normalizeEditStoneLists() records any displaced Move for unwind,
+    // rather than an independent request to empty the point.  
+    for (const m of [...move.addedBlackStones, ...move.addedWhiteStones])
+      requests.set(`${m.row},${m.column}`, 
+                   {row: m.row, column: m.column, color: m.color, addedStone: m});
+    this.normalizeEditStoneLists(move, requests.values());
   }
 
 
@@ -720,8 +726,7 @@ gotoStart (): void {
     debugAssert(move.isLifted && ! move.rendered,
                 "Only call readyForRendering on unrendered moves after liftPropertiesToMove().");
     if (move.isEditNode) { // isEditNode has been lifted from properties though move is unrendered
-      // Initialize edit node stone lists from parsed properties.
-      // IMPORTANT: make AB/AW Move objects, but don't add them to the board before doing deletions.
+      // Initialize effective edit node stone lists from parsed properties without changing the board.
       this.readyUnrenderedEditNode(move);
     } else if (! move.isPass) {
       this.checkForKill(move); // collects any move.deadStones
@@ -751,68 +756,107 @@ gotoStart (): void {
     move.rendered = true;
   } // readyForRendering()
 
-  /// readyUnrenderedEditNode is just a helper for readyForRendering.  It fills in move's edit node
-  /// lists with Move objects so later we can replayMove(move).
+  /// readyUnrenderedEditNode is just a helper for readyForRendering.  It interprets the parsed
+  /// setup directives and fills in move's effective edit lists so later we can apply them.
   ///
-  private readyUnrenderedEditNode (move: Move) {
+  private readyUnrenderedEditNode (move: Move): void {
     const props = move.parsedProperties;
     // Empty and comment-only edit nodes may have no properties left after lifting.
     if (props === null) return;
-    const telemetryComment = (r: number, c: number, sgf: string, msg: string) => {
-      // Capture some telemetry for debugging or discovering bad SGF writers.  SGF counts rows from
-      // the top, but goban display counts from bottom.
-      const rowStr = String(this.size + 1 - r);
-      const displayCol = modelCoordinateToDisplayLetter(c);
-      move.comments += `\nSGF ${sgf} stone at ${displayCol}${rowStr}, but there's ${msg}.`;
-
-    };
-    if (props["AB"]) {
-      for (const coord of props["AB"]) {
+    // Use a Map for keyed lookup with explicit undefined for missing entries, and direct iteration
+    // over the retained requests with values().
+    const requests = new Map<string, EditStoneRequest>();
+    const warnings: string[] = [];
+    // SGF specifies unique points across AB/AW/AE for a given node, independent of property order.
+    // Recover from conflicting directives by preferring additions over AE, and AW over AB.  Process
+    // in that precedence order so the first request for a point is the one we keep.  as const
+    // changes type from string[][] to readonly [ readonly ["AW", "white"] ...]  and "white" is
+    // known to be StoneColor.
+    const setupProperties = [["AW", StoneColors.White], ["AB", StoneColors.Black], 
+                             ["AE", StoneColors.NoColor]] as const;
+    for (const [directive, color] of setupProperties) {
+      const coords = props[directive];
+      if (coords === undefined) continue;
+      const usedCoords = new Set<string>();
+      for (const coord of coords) {
         const [r, c] = parsedToModelCoordinates(coord);
-        const existing = this.board.moveAt(r, c);
-        if (existing === null) {
-          const s = new Move(r, c, StoneColors.Black);
-          s.isEditNodeStone = true;
-          s.editParent = move;
-          move.addedBlackStones.push(s);
+        const key = `${r},${c}`;
+        const prior = requests.get(key);
+        // Check for a duplicate within this directive or a conflict with an earlier directive.
+        if (usedCoords.has(key) || prior !== undefined) {
+          // SGF counts rows from the top, but goban display counts from bottom.
+          const location = `${modelCoordinateToDisplayLetter(c)}${this.size + 1 - r}`;
+          if (usedCoords.has(key)) {
+            // This directive already specified this point which is bad SGF
+            warnings.push(`Duplicate ${directive} at ${location}.`);
+          } else if (prior !== undefined) {
+            // AE is processed last, so a conflicting prior request must be preferred AW or AB.
+            const retained = prior.color === StoneColors.White ? "AW" : "AB";
+            warnings.push(`${directive} at ${location} (conflicts with retained ${retained}).`);
+          }
+        } else {
+          requests.set(key, {row: r, column: c, color, addedStone: null});
         }
-        else {
-          telemetryComment(r, c, "AB", "already a stone");
-        }
+        usedCoords.add(key);
       }
     }
-    if (props["AW"]) {
-      for (const coord of props["AW"]) {
-        const [r, c] = parsedToModelCoordinates(coord);
-        const existing = this.board.moveAt(r, c);
-        if (existing === null) {
-          const s = new Move(r, c, StoneColors.White);
-          this.makeWhiteEditStone(s, move);
-        }
-        else {
-          telemetryComment(r, c, "AW", "already a stone");
-        }
-      }
-    }
-    // AE removal is applied against the current board and captured into editDeletedStones so that
-    // rewinding/restoring works consistently.
-    if (props["AE"]) {
-      for (const coord of props["AE"]) {
-        const [r, c] = parsedToModelCoordinates(coord);
-        const existing = this.board.moveAt(r, c);
-        if (existing !== null) {
-          move.editDeletedStones.push(existing);
-        }
-        else {
-          telemetryComment(r, c, "AE", "no stone");
-        }
-      }
-    }
+    this.normalizeEditStoneLists(move, requests.values());
+    // Unlike interactive edit clicks, parsed setup does not calculate captures.  AE includes
+    // removals due to earlier interactive captures; the setup directives specify board contents.
     // Remove for general hygiene, but nothing should look at these now.
     delete props["AB"];
     delete props["AW"];
     delete props["AE"];
-    if (Object.keys(props).length === 0) move.parsedProperties = null;
+    const remaining = Object.keys(props);
+    if (remaining.length === 0) move.parsedProperties = null;
+    // Preserve useful diagnostic information in the user's editable comment.  No warning for
+    // legitimate no-op setup changes or replacements; those can occur when pasting a subtree.
+    let diagnostic = "";
+    if (warnings.length > 0) {
+      diagnostic = "WARNING: SGF AB/AW/AE in a single node must specify unique board locations.  " +
+                   "SGFEditor ignored the following directives:\r\n" + warnings.join("\r\n");
+    } else if (requests.size === 0 && remaining.length > 0 &&
+               ! ("TR" in props || "SQ" in props || "LB" in props)) {
+      // Explain why this otherwise unsupported edit node may not change the displayed board.
+      diagnostic = `SGFEditor does not interpret these node properties: ${remaining.join(", ")}.  ` +
+                   "They are preserved when saving the game.";
+    }
+    if (diagnostic !== "" && move.comments !== diagnostic &&
+        ! move.comments.startsWith(diagnostic + "\r\n\r\n")) {
+      // Use the same CRLF convention as parsed comments so comparison with the UI is consistent.
+      move.comments = move.comments === "" ? diagnostic : diagnostic + "\r\n\r\n" + move.comments;
+      this.isDirty = true;
+    }
+  }
+
+  /// normalizeEditStoneLists rebuilds the effective addition/deletion lists for unique setup
+  /// requests against the parent board, without changing that board.  Each deletion must refer to
+  /// the actual Move on the board so unwind restores exactly what replay removed.  Requests that
+  /// would not change the board become no-ops.  Existing addition objects are reused if needed.
+  ///
+  private normalizeEditStoneLists (move: Move, requests: Iterable<EditStoneRequest>): void {
+    move.editDeletedStones = [];
+    move.addedBlackStones = [];
+    move.addedWhiteStones = [];
+    for (const request of requests) {
+      const existing = this.board.moveAt(request.row, request.column);
+      const existingColor = existing === null ? StoneColors.NoColor : existing.color;
+      if (existingColor === request.color) continue; // no-op
+      // An AE or opposite-color addition removes the actual parent stone, not an old reference
+      // saved from a previous board context.  Inspect all points before applying any deletions.
+      if (existing !== null) move.editDeletedStones.push(existing);
+      if (request.color === StoneColors.NoColor) continue; // we just removed it, moving on ...
+      const stone = request.addedStone === null ?
+                    new Move(request.row, request.column, request.color) : request.addedStone;
+      if (request.color === StoneColors.White) {
+        if (request.addedStone === null) this.makeWhiteEditStone(stone, move);
+        else move.addedWhiteStones.push(stone);
+      } else {
+        stone.isEditNodeStone = true;
+        stone.editParent = move;
+        move.addedBlackStones.push(stone);
+      }
+    }
   }
 
 /// readyUnrenderedAdornments is just a helper for readyForRendering.  This assumes parsed
@@ -985,7 +1029,7 @@ readyUnrenderedAdornments (move: Move): void {
       editMove.editDeletedStones = editMove.editDeletedStones.filter((m) => m !== match);                    
     }
     else if (color === StoneColors.White) {
-      // CIRCLESvsSTONES: Assign white stone display variant for newly created user moves.
+      // Assign white stone display variant for newly created user moves.
       this.makeWhiteEditStone(stone, editMove);
     } else {
       // Black additions need the same ownership information as white additions so later edit
@@ -1965,7 +2009,7 @@ export async function createGameFromParsedGame
   // Create new game and clean up current game (throws after this point require model cleanup)
   const g = createGame(size, handicap, komi, allBlack, allWhite, 
                        {curGame, setGame, getGames, setGames, getDefaultGame, setDefaultGame});
-  // CIRCLESvsSTONES: Assign white stone display variant for newly created user moves.
+  // Assign white stone display variant for newly created user moves.
   // general hygiene, delete stuff, shouldn't look here again
   delete props["HA"];
   delete props["AB"];
@@ -2375,8 +2419,14 @@ function genPrintNodeEditStones (move: Move, props: Record<string, string[]>, fl
   } else {
     delete props["AW"];
   }
-  if (move.editDeletedStones.length > 0) {
-    props["AE"] = move.editDeletedStones.map((m) => getParsedCoordinates(m, flipped, size));
+  // AB/AW overwrite the point in SGF; AE is only for points that end up empty.  Keep the
+  // displaced original Move in editDeletedStones for unwind, but do not print AE for that point.
+  // Compare the generated coordinates (including flipping) since SGF setup points must be unique.
+  const additions = new Set([...(props["AB"] ?? []), ...(props["AW"] ?? [])]);
+  const deletions = move.editDeletedStones.map((m) => getParsedCoordinates(m, flipped, size))
+                        .filter((coord) => ! additions.has(coord));
+  if (deletions.length > 0) {
+    props["AE"] = deletions;
   } else {
     delete props["AE"];
   }
