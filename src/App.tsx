@@ -44,17 +44,12 @@ export default function App() {
   const [showNewGameDlg, setShowNewGameDlg] = useState(false);
   const [showHelpDlg, setShowHelpDlg] = useState(false);
   const [showGameInfoDlg, setShowGameInfoDlg] = useState(false);
-  const [msgOpen, setMsgOpen] = useState(false);
   const [msgReq, setMsgReq] = useState<MessageRequest | null>(null);
-  // This message function is what GameProvider makes available as openMessageDialog.  Calling this
-  // immediately runs the lambda argument to the Promise constructor, which in turn hands to the
-  // lambda a "resolve" (can also pass a "reject", which we don't use).  Storing the msgReq and
-  // msgOpen cause a state change and re-render which shows the dialog.  The resolve is the Promise's
-  // continuation for a success case.  Calling the resolve later passes our true/false result to the
-  // caller of message/openMessageDialog.  The dialog knows in its onclose() to reset the state vars.
+  // This message function is what GameProvider makes available as openMessageDialog.  The
+  // request holds the Promise's resolve/reject callbacks.  A button continuation may open another
+  // message (e.g., an autosave prompt); closing the original request must not close the newer one.
   function message (text: string, opts?: ConfirmOptions): Promise<boolean> {
-    return new Promise<boolean>((resolve) => { setMsgReq({ text, opts, resolve });
-                                               setMsgOpen(true); });
+    return new Promise<boolean>((resolve, reject) => { setMsgReq({ text, opts, resolve, reject }); });
   }
   return (<GameProvider getComment={getComment} setComment={setComment}
                         openNewGameDialog={() => setShowNewGameDlg(true)} 
@@ -66,8 +61,9 @@ export default function App() {
                             message={(t) => message(t).then(() => {})} />
             <HelpOverlay open={showHelpDlg} onClose={() => setShowHelpDlg(false)}/>
             <GameInfoOverlay open={showGameInfoDlg} onClose={() => setShowGameInfoDlg(false)} />
-            <MessageDialog open={msgOpen} message={msgReq} 
-                           onClose={() => { setMsgOpen(false); setMsgReq(null); }} />
+            <MessageDialog open={msgReq !== null} message={msgReq}
+                           // Close only this request, not a newer one opened by its continuation.
+                           onClose={() => setMsgReq(req => req === msgReq ? null : req)} />
           </GameProvider>
   );
 } // App function
@@ -201,6 +197,10 @@ function AppContent({
           <div className={styles.status}>
             <div className={styles.statusTop} title={statusTop}>{statusTop}</div>
             <div className={styles.statusBottom}>{statusBottom}</div>
+            {appGlobals?.autoSaveWarning != null &&
+              <div role="status" style={{color: "#a33"}} title={appGlobals.autoSaveWarning}>
+                {appGlobals.autoSaveWarning.split("\n")[0]}
+              </div>}
           </div>
         </div>
 

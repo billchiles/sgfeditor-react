@@ -245,24 +245,31 @@ function createWindow () {
   });
   // Cleanup on system window close check game dirty state, prompts to save, cleans up autodave.
   // Asks renderer for game state.
-  win.on("closed", () => {
-    if (mainWindow === win) mainWindow = null;
-  });
+  win.on("closed", () => {if (mainWindow === win) mainWindow = null;});
   let isClosing = false;
+  let closeApproved = false;
   // Hook window close so we can prompt for the open games' dirty state.
   win.on("close", async (e) => {
-    // Prevent re-entry.  When we later call win.close() after a successful close handshake,
-    // Electron fires "close" again and we let that second pass fall through naturally.
+    // Only our own win.close() after a successful handshake may fall through.  A second user
+    // close during a pending save must not bypass the handshake.
+    if (closeApproved) return;
+    e.preventDefault();
     if (isClosing) return;
-    // Mark that main now owns this close transaction before any async/re-entrancy can occur.
     isClosing = true;
-    e.preventDefault(); // Always intercept close so we can decide what to do
     try {
       const closeState = 
         await requestRendererValue<{ dirtyCount: number, dirtyFilenames: string[] }>(
           win, "app:query-close-state", "app:query-close-state-result");
-      const dirtyCount = closeState?.dirtyCount ?? 0;
-      const dirtyFilenames = closeState?.dirtyFilenames ?? [];
+      if (closeState === null) {
+        await dialog.showMessageBox(win, 
+                                    {type: "error", message: "Could not check unsaved games.",
+                                     detail: 
+                                     "The application will remain open.  Try closing again."});
+        isClosing = false;
+        return;
+      }
+      const dirtyCount = closeState.dirtyCount;
+      const dirtyFilenames = closeState.dirtyFilenames;
       if (dirtyCount > 0) {
         const onlyOne = dirtyCount === 1;
         const title = onlyOne ? "Unsaved Game" : "Unsaved Games";
@@ -275,14 +282,17 @@ function createWindow () {
           type: "question", buttons: onlyOne ? ["Save", "Don’t Save", "Cancel App Close"] : 
                                                ["Save All", "Don’t Save", "Cancel App Close"],
           defaultId: 0, cancelId: 2, noLink: true,
-          title: title, message: message, detail: detail,
-        });
+          title: title, message: message, detail: detail,});
         if (result.response === 0) { // request renderer to save
           const saved = await requestRendererValue<boolean>(
-            // 1m timeout for saving and any SaveAs dialogs, but if user takes longer, this call
-            // throws, and the catch block sets isClosing for user to click close again when done
+            // 1m timeout for saving and any SaveAs dialogs.  Null means no confirmation; keep
+            // the app open so the user can finish saving and then try closing again.
             win, "app:save-before-close", "app:save-before-close-result", 60000);
-          if (! saved) {
+          if (saved === null || ! saved) {
+            if (saved === null)
+              await dialog.showMessageBox(
+                win, {type: "error", message: "Could not confirm that games were saved.",
+                      detail: "The application will remain open."});
             isClosing = false;
             return; // if failed or user-cancelled SaveAs, abort app closing
           }
@@ -297,8 +307,10 @@ function createWindow () {
         await requestRendererValue<boolean>(
           win, "app:discard-autosave-before-close", "app:discard-autosave-before-close-result");
       }
+      closeApproved = true;
       win.close();
     } catch (err) {
+      closeApproved = false;
       console.error("Error during close handling?  Or user took longer to save, no problem:", err);
       isClosing = false;
     }

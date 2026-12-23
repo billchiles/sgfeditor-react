@@ -60,6 +60,7 @@ export type AppGlobals = {
   setComment: (text: string) => void;
   // Global render tick that increments whenever the model changes
   version: number;
+  autoSaveWarning: string | null; // last autosave failure, cleared on successful retry
   // Manually force a redraw from any UI or model code
   bumpVersion: () => void;
   // Tree rendering control (layout recompute vs. highlight-only re-render)
@@ -308,18 +309,16 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
   //
   // One place to kick off the New (cmd) Game flow (pre-check dirty, ask UI to open modal)
   const startNewGameFlow = useCallback(async () => {
-    const lastCmd = getLastCommand();
-    setLastCommand({ type: CommandTypes.NoMatter }); // checkDirtySave may change last cmd type
-    await checkDirtySave(gameRef.current, fileBridge, lastCmd, setLastCommand, appStorageBridge,
+    setLastCommand({ type: CommandTypes.NoMatter });
+    await checkDirtySave(gameRef.current, fileBridge, appStorageBridge,
                          getDefaultGame, setDefaultGame, false, // don't delete autosave if no save
-                         openMessageDialog!, async () => { openNewGameDialog(); });
-  }, [fileBridge, openNewGameDialog, getLastCommand, setLastCommand,appStorageBridge]);
+                         openMessageDialog!, () => { openNewGameDialog(); });
+  }, [fileBridge, openNewGameDialog, setLastCommand,appStorageBridge]);
   //
   // Electron file activation (by absolute path).  Same dirty-check flow as Open Cmd, but skips file
   // picking.
   const openFileFromActivationPath = useCallback(async (filePath: string) => {
     fileActivationHappenedRef.current = true;
-    const lastCmd = getLastCommand();
     setLastCommand({ type: CommandTypes.NoMatter });
     // Continuation to pass to checkDirtySave to maintain user activation (which doesn't matter here)
     const doOpenContinuation = async () => {
@@ -339,10 +338,10 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
       focusOnRoot();
     };
     // Maybe save current dirty game, continue to open file game
-    await checkDirtySave(gameRef.current, fileBridge, lastCmd, setLastCommand, appStorageBridge,
+    await checkDirtySave(gameRef.current, fileBridge, appStorageBridge,
                          getDefaultGame, setDefaultGame, false, // don't delete autosave if no save
                          openMessageDialog!, doOpenContinuation);
-  }, [getLastCommand, setLastCommand, getGames, setGames, setGame, fileBridge, appStorageBridge,
+  }, [setLastCommand, getGames, setGames, setGame, fileBridge, appStorageBridge,
       openMessageDialog, getLastCreatedGame, setLastCreatedGame,
       getDefaultGame, setDefaultGame, bumpVersion, bumpTreeLayoutVersion]);
   //
@@ -403,12 +402,13 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
         const unnamedExists = await appStorageBridge.exists(UNNAMED_AUTOSAVE);
         if (! unnamedExists) return;
         const autoSaveTime = await appStorageBridge.timestamp(UNNAMED_AUTOSAVE);
-        const autosaveAge = autoSaveTime !== null ? (Date.now() - autoSaveTime) 
-                                                 : Number.POSITIVE_INFINITY;
-        if (autosaveAge > UNNAMED_AUTOSAVE_TIMEOUT_HOURS * 60 * 60 * 1000) { // convert to ms
-          await appStorageBridge.delete(UNNAMED_AUTOSAVE); 
-          return; 
+        if (autoSaveTime !== null &&
+            Date.now() - autoSaveTime > UNNAMED_AUTOSAVE_TIMEOUT_HOURS * 60 * 60 * 1000) {
+          const warning = await tryDeleteAutoSave(appStorageBridge, UNNAMED_AUTOSAVE);
+          if (warning !== null) await openMessageDialog(warning);
+          return;
         }
+        if (cancelled || fileActivationHappenedRef.current) return;
         const useAutoSave = await openMessageDialog("Found an unnamed auto saved game.",
                                                     { title: "Open unnamed autosave ?",
                                                       primary: "Open autosave",
@@ -420,26 +420,35 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
         if (fileActivationHappenedRef.current) return;
         if (useAutoSave) {
           const data = await appStorageBridge.readText(UNNAMED_AUTOSAVE);
-          if (data) {
-            const curgame = gameRef.current;
-            await parseAndCreateGame(null, "", fileBridge, data, gameRef,
-                                     { curGame: curgame, setGame, setLastCreatedGame, getGames,
-                                       setGames, getDefaultGame, setDefaultGame });
+          if (cancelled || fileActivationHappenedRef.current) return;
+          if (data === null) throw new Error("Could not read the unnamed autosave.");
+          const curgame = gameRef.current;
+          setLastCreatedGame(null);
+          try {
+            const g = await parseAndCreateGame
+              (null, "", fileBridge, data, gameRef,
+               { curGame: curgame, setGame, setLastCreatedGame, getGames, setGames, getDefaultGame,
+                 setDefaultGame });
             // Ensure no file association; treat as unsaved content.
-            const g = gameRef.current; // current game and games list already fixed up
             g.isDirty = true;
-            // Make sure no bogus info stored from unnamed "file"
             g.saveCookie = null; g.filename = null; g.filebase = null;
-            // Remove the original default game if still present.
-            // if (defaultGame && games.includes(defaultGame)) {
-            //   const filtered = games.filter(x => x !== defaultGame);
-            //   setGames([g, ...filtered.filter(x => x !== g)]);
-            // }
+            bumpVersion();
+            // Keep the recovery file until the recovered game is saved or deliberately discarded.
+          } catch (err) {
+            await discardFailedGameCreation
+              (gameRef, {getLastCreatedGame, setGame, getGames, setGames, getDefaultGame, 
+                setDefaultGame, setLastCommand});
+            throw err;
+          } finally {
+            setLastCreatedGame(null);
           }
+        } else {
+          const warning = await tryDeleteAutoSave(appStorageBridge, UNNAMED_AUTOSAVE);
+          if (warning !== null) await openMessageDialog(warning);
         }
-      await appStorageBridge.delete(UNNAMED_AUTOSAVE);
-      } catch {
-        try { await appStorageBridge.delete(UNNAMED_AUTOSAVE); } catch {}
+      } catch (err) {
+        // Do not delete the recovery file when reading or creating the game failed.
+        await openMessageDialog(`Could not recover the unnamed autosave.\nThe recovery file has not been deleted.\n\n${errorDetail(err)}`);
       }
     })(); // IIFE async invocation
     return () => { cancelled = true; }; // signal the above code something aborted render / execution
@@ -448,6 +457,7 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
   //
   // AUTO SAVE
   const autosavedbgstop = false;
+  const [autoSaveWarning, setAutoSaveWarning] = useState<string | null>(null);
   // need useRef for stability of value across renders to avoid the interval timer trying to cancel
   // an old inactivity timer ID it closed over any number of version ticks prior
   const lastSaveAtRef = useRef<number>(Date.now());
@@ -461,8 +471,8 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
       if (idleTidRef.current !== null) { 
         window.clearTimeout(idleTidRef.current); 
         idleTidRef.current = null; }
-      await maybeAutoSave(gameRef.current, appStorageBridge);
-      lastSaveAtRef.current = Date.now(); // tells next closure (inactivity autosave) saved before it fired
+      if (await maybeAutoSave(gameRef.current, appStorageBridge, setAutoSaveWarning))
+        lastSaveAtRef.current = Date.now(); // tells inactivity timer we just saved
     }, AUTOSAVE_INTERVAL);
     return () => window.clearInterval(id);
   }, [appStorageBridge]); // mount/unmount only
@@ -472,8 +482,8 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
     idleTidRef.current = window.setTimeout(async () => {
       // conservative check to avoid timer jitter, event loop lag, etc., and saving simultaneously
       if (Date.now() - (lastSaveAtRef.current ?? 0) < 1_000) return;
-      await maybeAutoSave(gameRef.current, appStorageBridge);
-      lastSaveAtRef.current = Date.now();
+      if (await maybeAutoSave(gameRef.current, appStorageBridge, setAutoSaveWarning))
+        lastSaveAtRef.current = Date.now();
       idleTidRef.current = null;
     }, AUTOSAVE_INACTIVITY_INTERVAL);
     return () => {
@@ -530,31 +540,34 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
     // Main asks renderer to save dirty games before close.  Renderer owns Game state, save logic,
     // save ordering, and autosave cleanup.  Main only decides whether it should ask for saving.
     const removeSaveForCloseHandler = window.electron.setSaveBeforeCloseHandler(async () => {
-      gameRef.current.saveCurrentComment();
-      const dirtyGames = getDirtyGamesForAppClose(getGames());
-      for (const g of dirtyGames) {
-        const ok = await saveGameBeforeClose(g, fileBridge, appStorageBridge,
-                                             getDefaultGame, setDefaultGame);
-        if (! ok) {
-          bumpVersion();
-          return false;
+      try {
+        gameRef.current.saveCurrentComment();
+        const dirtyGames = getDirtyGamesForAppClose(getGames());
+        for (const g of dirtyGames) {
+          const ok = await saveGameBeforeClose(g, fileBridge, appStorageBridge,
+                                               getDefaultGame, setDefaultGame);
+          if (! ok) return false;
         }
+        return true;
+      } catch (err) {
+        console.error(err);
+        void openMessageDialog(`Could not save games before closing.\n\n${errorDetail(err)}`).catch(console.error);
+        return false;
+      } finally {
+        bumpVersion();
       }
-      bumpVersion();
-      return true;
     });
-    // Main only uses this path when the user chose "Don't Save" or when there are no dirty games
-    // and main wants renderer to clean up any stale autosaves before exit.
+    // Main uses this path after "Don't Save" or when there are no dirty games.  Only discard
+    // dirty games' autosaves; a clean default game could share its name with a failed recovery
+    // that we intentionally preserved.  Successful explicit saves already attempt cleanup.
     const removeDiscardAutosaveBeforeCloseHandler =
       window.electron.setDiscardAutosaveBeforeCloseHandler(async () => {
         const curGame = gameRef.current;
         curGame.saveCurrentComment();
         const games = getGames();
         for (const g of games) {
-          const autoSaveName = getAutoSaveName(g.filebase);
-          const existed = await appStorageBridge.exists(autoSaveName);
-          if (existed)
-            await appStorageBridge.delete(autoSaveName);
+          if (g.isDirty)
+            await tryDeleteAutoSave(appStorageBridge, getAutoSaveName(g.filebase));
         }
         return true;
       });
@@ -564,7 +577,8 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
       removeSaveForCloseHandler();
       removeDiscardAutosaveBeforeCloseHandler();
     };
-  }, [gameRef, fileBridge, appStorageBridge, getGames, getDefaultGame, setDefaultGame, bumpVersion]);  
+  }, [gameRef, fileBridge, appStorageBridge, getGames, getDefaultGame, setDefaultGame, bumpVersion,
+      openMessageDialog]);
   //
   // CMDDEPENDENCIES -- One object to pass to top-level commands that updates if dependencies change.
   // React takes functions anywhere it takes a value and invokes it to get the value if types match.
@@ -615,7 +629,7 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
     () => ({game: gameRef.current, getGame, setGame, getGames, setGames,
             getDefaultGame, setDefaultGame,
             getLastCreatedGame, setLastCreatedGame, getComment, setComment,
-            version, bumpVersion,
+            version, bumpVersion, autoSaveWarning,
             treeLayoutVersion, bumpTreeLayoutVersion, treeHighlightVersion, bumpTreeHighlightVersion,
             setTreeRemapper,
             showHelp: () => { openHelpDialog(); }, showGameInfo: () => { openGameInfoDialog(); },
@@ -624,7 +638,7 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
             showMessage: openMessageDialog,
             openSgf, saveSgf, saveSgfAs, newGame,
             getLastCommand, setLastCommand,}),
-    [version, bumpVersion, getComment, setComment, openSgf, saveSgf, saveSgfAs, setGames, getGame, 
+    [version, bumpVersion, autoSaveWarning, getComment, setComment, openSgf, saveSgf, saveSgfAs, setGames, getGame,
      setGame, treeLayoutVersion, bumpTreeLayoutVersion, treeHighlightVersion, 
      bumpTreeHighlightVersion, setTreeRemapper, openHelpDialog, openGameInfoDialog, 
      openMessageDialog]
@@ -737,7 +751,7 @@ async function handleKeyPressed (deps: CmdDependencies, e: KeyboardEvent) {
     e.preventDefault();
     e.stopPropagation();
     curgame.exitEditMode();
-    // startNewGameFlow sets last command type to NoMatter, but checkDirtySave() may change it
+    // startNewGameFlow sets last command type to NoMatter.
     void deps.startNewGameFlow(); // void explicitly ignores result
     return;
   // ROTATE GAMES MRU
@@ -1005,9 +1019,8 @@ function isEditingTarget (t: EventTarget | null): boolean {
 ///
 async function doOpenButtonCmd (
     {gameRef, bumpVersion, fileBridge, getGames, setGames, setGame, getLastCreatedGame,
-     setLastCreatedGame, getLastCommand, setLastCommand, getDefaultGame, setDefaultGame, 
+     setLastCreatedGame, setLastCommand, getDefaultGame, setDefaultGame,
      bumpTreeLayoutVersion, showMessage, appStorageBridge}: CmdDependencies):  Promise<void> {
-  const lastCmd = getLastCommand();
   setLastCommand({ type: CommandTypes.NoMatter }); 
   //
   // TRYING WEIRD IMPL THAT MAKES THE ENTIRE BODY BE A CONTINUATION PASSED TO checkDirtySave SO THAT
@@ -1020,17 +1033,22 @@ async function doOpenButtonCmd (
     let fileHandle = null;
     let filename = "";
     let data = "";
-    if (fileBridge.canPickFiles()) { // Normal path
-      const res = await fileBridge.pickOpenFile();
-      if (res === null) return;  // User aborted.
-      fileHandle = res.cookie;
-      filename = res.filename;
-    } else {
-      // Can't just get file info, prompt user and open file, not normal path, defensive programming.
-      const res = await fileBridge.open();
-      if (res === null) return; // User aborted.
-      filename = res.path!; // res !== null, path has value.
-      data = res.data;  // Don't bind cookie, we know it is null because can't pick files.
+    try {
+      if (fileBridge.canPickFiles()) { // Normal path
+        const res = await fileBridge.pickOpenFile();
+        if (res === null) return;  // User aborted.
+        fileHandle = res.cookie;
+        filename = res.filename;
+      } else {
+        // Can't just get file info, prompt user and open file, not normal path, defensive programming.
+        const res = await fileBridge.open();
+        if (res === null) return; // User aborted.
+        filename = res.path!; // res !== null, path has value.
+        data = res.data;  // Don't bind cookie, we know it is null because can't pick files.
+      }
+    } catch (err) {
+      await showMessage(`Could not choose or read a file to open.\n\n${errorDetail(err)}`);
+      return;
     }
     // Now fileHandle is non-null, or data should have contents.  filename is a path or filebase.
     // Check if file already open and in Games
@@ -1051,7 +1069,7 @@ async function doOpenButtonCmd (
     focusOnRoot();
   }; // whole body as doOpenContinuation
   // 
-  await checkDirtySave(gameRef.current, fileBridge, lastCmd, setLastCommand, appStorageBridge,
+  await checkDirtySave(gameRef.current, fileBridge, appStorageBridge,
                        getDefaultGame, setDefaultGame, false, // don't delete autosave if no save
                        showMessage!, doOpenContinuation);
   //
@@ -1122,16 +1140,11 @@ export function addOrGotoGame (arg: { g: Game } | { idx: number }, curGame: Game
                                                            newCurrent.comments);
 }
 
-/// CheckDirtySave prompts whether to save the game if it is dirty. If saving, then it uses the
-/// game filename, or prompts for one if it is null. This is exported for use in app.tsx or
-/// process kick off code for file activation. It takes a game optionally for checking a game
-/// that is not the current game (when deleting games).  There is a flag to always delete auto save
-/// files so that new game and open file can switch to a new game and leave the current game dirty
-/// with an auto save file for safety, but close game can always clean up if user chose not to save.
-///
-/// LEGACY: lastCommand is set by caller after fetching lastCmd passed in.  This leaves lastCommand
-/// as caller set, unless it needs to signal no prompt to save on subsequent call due to browser 
-/// failing to open new/open dialog after asking to save. LEGACY from before adding continuation.
+/// CheckDirtySave prompts whether to save the game if it is dirty.  If saving, then it uses the
+/// game filename, or prompts for one if it is null.  New/Open can leave the current game dirty with
+/// an autosave for safety.  When closing is true, delete the autosave on Don't Save, but do not run
+/// the continuation on a real save failure.  The continuation may be synchronous or asynchronous
+/// and runs at most once.
 ///
 /// MAJOR BROWSER / REACT issue:
 /// There is a browser (and maybe electron shell) issue with “transient user activation” rule where
@@ -1140,112 +1153,67 @@ export function addOrGotoGame (arg: { g: Game } | { idx: number }, curGame: Game
 /// and then calls like showOpenFilePicker / showSaveFilePicker may be ignored or blocked, so the 
 /// Open dialog (and sometimes your New Game modal timing) never shows.
 ///
-async function checkDirtySave (g: Game, fileBridge: FileBridge, _lastCmd: LastCommand,
-                               _setLastCommand: (c: LastCommand) => void, appStorage: AppStorageBridge,
-                               getDefaultGame: () => Game | null, 
+async function checkDirtySave (g: Game, fileBridge: FileBridge, appStorage: AppStorageBridge,
+                               getDefaultGame: () => Game | null,
                                setDefaultGame: (g: Game | null) => void,
-                               alwaysDeleteAutoSave: boolean,
+                               closing: boolean,
                                message: ShowMessageDialogSig,
-                               continuaton: () => Promise<void>): Promise<void> {
-  // bind basename early before any save as or renaming to clean up autosave later
-  const priorAutoSaveName = g.filebase; 
-  // Save the current comment back into the model
-  g.saveCurrentComment();
-  let ranContinuation = false;
-  // HACK lastCmd.type for browser event / dialog handling.  Sometimes prompting the user to save
-  // the browser doesn't show the new or open dialog, and you have to invoke the command again and
-  // try a different timing when you answer the prompt to save.  So, let's try not prompting the
-  // second time the command is invoked.
-  if (g.isDirty) { // && 
-      // Don't prompt to save if user just denied saving and had to re-invoke new/open game
-      // LEGACY: Now wired with continuation so don't lose user-initiated context to prompt,
-      // so can prompt to save dirty and continue open dialog.  Don't really use lastCmd.type now.
-      // ! (lastCmd.type === CommandTypes.SavePromptHack && lastCmd.cookie.dirtyGame === g)) {
+                               continuation: () => void | Promise<void>): Promise<void> {
+  // A continuation can be synchronous (New Game) or async (Open or Close).  Await either.  Continue
+  // on successful save, Don't Save, or cancelled Save As.  Do not automatically continue after a
+  // failed save.
+  try {
+    // Save the current comment back into the model before checking dirty.
+    if (g.saveCurrentComment()) g.onChange();
+    if (! g.isDirty) {
+      await continuation();
+      return;
+    }
     await message("Game is unsaved.  Confirm saving game.",
       { title: "Confirm Saving Game", primary: "Save", secondary: "Don’t Save",
         onConfirm: async () => {
-          if (g.saveCookie !== null) {
-             fileBridge.save(g.saveCookie, g.filename!, g.buildSGFString());
-             g.isDirty = false;
-             // if just saved default game, then it is no longer a default game
-             if (g === getDefaultGame()) setDefaultGame(null);
-           } else {
-             const tmp = await fileBridge.saveAs("game01.sgf", g.buildSGFString());
-             if (tmp !== null) {
-               g.saveGameFileInfo(tmp.cookie, tmp.filename);
-               g.isDirty = false;
-             // if just saved default game, then it is no longer a default game
-             if (g === getDefaultGame()) setDefaultGame(null);
-             }
-           }
-          if (! g.isDirty) { // Save As branch above could leave file unsaved and dirty
-            const autoSaveName = getAutoSaveName(priorAutoSaveName);
-            if (await appStorage.exists(autoSaveName))
-              await appStorage.delete(autoSaveName);
+          let warning: string | null = null;
+          try {
+            const result = await saveGameToFile(g, fileBridge, appStorage,
+                                                getDefaultGame, setDefaultGame,
+                                                g.saveCookie === null ? "game01.sgf" : 
+                                                  g.filename!, g.saveCookie === null);
+            if (result !== null) warning = result.cleanupWarning;
+          } catch (err) {
+            const detail = `Could not save ${exhaustiveGameBasename(g)}.  ` +
+                           `Your game is still open and unsaved.\n\n${errorDetail(err)}`;
+            if (closing) {
+              await message(detail);
+            } else {
+              // New/Open does not close the dirty game.  Use a fresh click for the continuation
+              // so the user can still launch a browser file picker after seeing the error.
+              await message(detail, {primary: "Continue without Saving", secondary: "Cancel",
+                                     onConfirm: continuation});
+            }
+            return;
           }
-           await continuaton(); // file opening, new game, etc.
-           ranContinuation = true;
+          // Cancellation of Save As is not a save failure.  Continue, without clearing dirty or
+          // deleting recovery data.  A cleanup warning after a successful write is not a save error.
+          if (warning !== null)
+            await message(warning, {primary: "Continue", secondary: "Cancel",
+                                    onConfirm: continuation});
+          else
+            await continuation();
         },
         onCancel: async () => {
-          // setLastCommand({ type: CommandTypes.SavePromptHack, cookie: { dirtyGame: g } })
           // Close game means user is done and chose not to save, so no need to keep auto save.
-          if (alwaysDeleteAutoSave) {
-            const autoSaveName = getAutoSaveName(priorAutoSaveName);
-            if (await appStorage.exists(autoSaveName))
-              await appStorage.delete(autoSaveName);
+          if (closing) {
+            const warning = await tryDeleteAutoSave(appStorage, getAutoSaveName(g.filebase));
+            if (warning !== null) await message(warning);
           }
-          await continuaton(); // file opening, new game, etc.
-          ranContinuation = true;
+          await continuation();
         },
       });
-  } 
-  if (! ranContinuation) continuaton();
+  } catch (err) {
+    // A continuation that throws must not be retried after the dialog resolves.
+    await message(`Could not complete the command.\n\n${errorDetail(err)}`);
+  }
 } // checkDirtySave()
-//
-// LEGACY: WORKING VERSION WITH LAST CMD HACK TO AVOID BROWSER REFUSING TO OPEN FILES, before all the
-// continuations passed down from doOpenButtonCmd, startNewGameFlow, etc., through checkDirtySave,
-// to MessageDialog.
-//
-// async function checkDirtySave (g: Game, fileBridge: FileBridge, lastCmd: LastCommand,
-//                                setLastCommand: (c: LastCommand) => void): Promise<void> {
-//   // Save the current comment back into the model
-//   g.saveCurrentComment();
-//   // Consider HACK for browser event / dialog handling.  Sometimes when we prompt the user to save
-//   // the browser doesn't show the new or open dialog, and you have to invoke the command again and
-//   // try a different timing when you answer the prompt to save.  So, let's try not prompting the
-//   // second time the command is invoked.
-//   if (g.isDirty && 
-//       // Don't prompt to save if user just denied saving and had to re-invoke new/open game
-//       ! (lastCmd.type === CommandTypes.SavePromptHack && lastCmd.cookie.dirtyGame === g)) {
-//     // g.message must be set if this is running, and the board is dirty.
-//     const savep = await g.message!.confirm?.("Game is unsaved, OK save, Cancel/Esc leave unsaved.")
-//     if (! savep)
-//       setLastCommand({ type: CommandTypes.SavePromptHack, cookie: { dirtyGame: g } })
-//     else {
-//       if (g.saveCookie !== null) {
-//         fileBridge.save(g.saveCookie, g.filename!, g.buildSGFString());
-//       } else {
-//         const tmp = await fileBridge.saveAs("game01.sgf", g.buildSGFString());
-//         if (tmp !== null) {
-//           g.saveGameFileInfo(tmp.cookie, tmp.filename);
-//         }
-//       }
-//     }
-//   } else {
-//     // Clean up autosave file to avoid dialog when re-opening about unsaved file edits.
-//     // IF the user saved to cookie, then WriteGame cleaned up the auto save file.
-//     // If user saved to a new file name, then there was no storage or specific autosave file.
-//     // If the user didn't save, still clean up the autosave since they don't want it.
-//     if (g.saveCookie) {
-//       // If game had a saveCookie, we can compute an autosave name
-//       // const autoName = g.getAutoSaveName(g.saveCookie);
-//       // await g.deleteAutoSave(autoName);
-//     } else {
-//       // Unnamed scratch game: clean up the unnamed autosave
-//       // await g.deleteUnnamedAutoSave();
-//     }
-//   }
-// }
 
 /// doOpenGetFileGame calls getFileGameCheckingAutoSave wrapped in try/catch and error handling and
 /// cleaning up if a partial new game was created that we need to toss.  If fileHandle is null, then
@@ -1259,56 +1227,48 @@ async function doOpenGetFileGame (
               setGame: (g: Game) => void, getGames: () => Game[], setGames: (gs: Game[]) => void,
               getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void,
               setLastCommand: (c: LastCommand) => void}) {
-  if (fileHandle !== null || data !== "") { // if we can do anything to get file contents
-    const curgame = gameref.current; // Stash in case we have to undo due to file error.
-    //console.log(`opening: ${(fileHandle as any).name}`)
-    try {
-      cleanup.setLastCreatedGame(null);
-      // THE NEXT LINE is the essence of this function.
-      await getFileGameCheckingAutoSave(fileHandle, filename, fileBridge, data, appStorage,
-                                        showMessage,
-                                        {gameRef: gameref, setGame: cleanup.setGame, 
-                                         setLastCreatedGame: cleanup.setLastCreatedGame,
-                                         getGames: cleanup.getGames, setGames: cleanup.setGames,
-                                         getDefaultGame: cleanup.getDefaultGame,
-                                         setDefaultGame: cleanup.setDefaultGame});
-    }
-    catch (err: unknown) {
-      // At this point Game Context appglobals could have a new bad game in the games list.
-      // It should not be true that global context current game was set, and then we threw.
-      // Cleanup should just be making game, clearing board display, adding the game to global games.
-      // Narrow the type of 'e' to Error for safe access to 'message'
-      if (err instanceof SGFError) {
-        await curgame.message!.message(
-          `IO/SGF Error with opening or reading file.\n\n${err.message}\n\n${err.stack}`);
-      } else if (err instanceof Error) 
-        await curgame.message!.message(`Error opening game.\n\n${err.message}\n\n${err.stack}`);
-      const lastg = cleanup.getLastCreatedGame();
-      if (lastg !== null) {
-        // Error after creating game, so remove it and reset board to last game or default game.
-        // The games list may not contain curgame (above) because creating new games may delete the 
-        // initial default game.  Did this before message call in C# since it cannot await in catch.
-        // I think we want to use curgame here, not gameref, so we see the game that was current
-        // when this function started executing.
-        await removeGame({gameRef: gameref, setGame: cleanup.setGame, getGames: cleanup.getGames,
-                          setGames: cleanup.setGames,
-                          /*getLastCommand: cleanup.getLastCommand,*/ setLastCommand: cleanup.setLastCommand,
-                          getDefaultGame: cleanup.getDefaultGame, setDefaultGame: cleanup.setDefaultGame
-                         }, lastg);
-        }
-        // await curgame.message!.message(
-        //   `Error opening or reading file.\n\n${err.message}\n\n${err.stack}`);
-      }
-    finally {
-      cleanup.setLastCreatedGame(null); // C# didn't do this, but this is only useful for cleaning up opens.
-    }
-  } // if can do anything
+  let warning: string | null = null;
+  try {
+    cleanup.setLastCreatedGame(null);
+    warning = await getFileGameCheckingAutoSave // THIS IS THE ESSENCE OF THIS FUNCTION
+      (fileHandle, filename, fileBridge, data, appStorage, showMessage,
+       {gameRef: gameref, setGame: cleanup.setGame, setLastCreatedGame: cleanup.setLastCreatedGame,
+        getGames: cleanup.getGames, setGames: cleanup.setGames, 
+        getDefaultGame: cleanup.getDefaultGame, setDefaultGame: cleanup.setDefaultGame});
+  } catch (err: unknown) {
+    // Restore the previous game before reporting the error, even if the error dialog fails.
+    await discardFailedGameCreation(gameref, cleanup);
+    const kind = err instanceof SGFError ? "IO/SGF Error" : "Error";
+    console.error(err);
+    await gameref.current.message!.message(
+      `${kind} opening or reading ${filename}.\n\n${errorDetail(err)}`);
+    return;
+  } finally {
+    cleanup.setLastCreatedGame(null);
+  }
+  // A failure deleting an autosave is not a failure opening the game.
+  if (warning !== null) await showMessage(warning);
 } //doOpenGetFileGame()
 
-/// GetFileGameCheckingAutoSave checks the auto save file and prompts user whether to
-/// use it.  If we use the auto save file, then we need to mark game dirty since the file
-/// is not up to date.  We also delete the auto save file at this point.  This is public
-/// for code in app.xaml.cs to call.  If fileHandle is null, then data must not be "".
+/// discardFailedGameCreation removes a partially initialized game from the current game and MRU
+/// list.  Both normal Open and startup recovery use this when game creation throws.
+///
+async function discardFailedGameCreation (
+    gameRef: React.MutableRefObject<Game>,
+    cleanup: {getLastCreatedGame: () => Game | null, setGame: (g: Game) => void,
+              getGames: () => Game[], setGames: (gs: Game[]) => void,
+              getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void,
+              setLastCommand: (c: LastCommand) => void}): Promise<void> {
+  const lastg = cleanup.getLastCreatedGame();
+  if (lastg !== null)
+    await removeGame({gameRef, ...cleanup}, lastg);
+}
+
+/// GetFileGameCheckingAutoSave checks the auto save file and prompts user whether to use it.  If we
+/// use the auto save file, then we need to mark game dirty since the file is not up to date.  Keep
+/// that recovery file until the game is saved or discarded.  If opening the older file, delete the
+/// autosave only after successful creation.  Return any cleanup warning separately from game
+/// creation errors.  If fileHandle is null, data must not be "".
 ///
 async function getFileGameCheckingAutoSave 
     (fileHandle: unknown, filename: string, fileBridge: FileBridge, data: string,
@@ -1316,21 +1276,34 @@ async function getFileGameCheckingAutoSave
      gamemgt: {gameRef: React.MutableRefObject<Game>, setGame: (g: Game) => void,
                setLastCreatedGame: (g: Game | null) => void,
                getGames: () => Game[], setGames: (gs: Game[]) => void,
-               getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void}) {
+               getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void}):
+     Promise<string | null> {
   // Check auto save file exisitence and ask user which to use.
   const curgame = gamemgt.gameRef.current;
   const autoSaveName = getAutoSaveName(filename); // autosave name based on filebase
-  if (await appStorage.exists(autoSaveName)) {
+  let recoveryExists = false;
+  let warning: string | null = null;
+  try {
+    recoveryExists = await appStorage.exists(autoSaveName);
+  } catch (err) {
+    // App storage may be unavailable even when ordinary file IO is working.  Keep Open usable.
+    warning = `Could not check autosave ${autoSaveName}.  ` +
+              `Opened the selected file instead.\n\n${errorDetail(err)}`;
+    console.warn(warning);
+  }
+  if (recoveryExists) {
     const autosSaveTime = await appStorage.timestamp(autoSaveName); 
     const filebase = filename.split(/[/\\]/).pop() ?? filename;
-    if (autosSaveTime !== null && autosSaveTime > (await fileBridge.getWriteDate(fileHandle) ?? 0) &&
-        await showMessage(`Found more recent auto saved file for ${filebase}.`,
+    if ((autosSaveTime === null || 
+         autosSaveTime > (await fileBridge.getWriteDate(fileHandle) ?? 0)) &&
+        await showMessage(autosSaveTime === null ? 
+                            `Found auto saved file for ${filebase} with unknown date.` :
+                            `Found more recent auto saved file for ${filebase}.`,
                           {title: "Confirm Opening Autosave", primary: "Open Autosave", 
-                           secondary: "Open Older File"})) {
+                           secondary: "Open Older File"})) { //IF
       const autodata = await appStorage.readText(autoSaveName);
       if (autodata === null)
-        throw new Error(
-          "Auto save file existed, user chose to open it, but App Storage had no data.");
+        throw new Error("Auto save file existed, user chose to open it, but App Storage had no data.");
       await parseAndCreateGame(null, autoSaveName, fileBridge, autodata, gamemgt.gameRef, 
                          {curGame: curgame, setGame: gamemgt.setGame, 
                           setLastCreatedGame: gamemgt.setLastCreatedGame, getGames: gamemgt.getGames, 
@@ -1339,6 +1312,7 @@ async function getFileGameCheckingAutoSave
       const nowCurrent = gamemgt.gameRef.current;
       nowCurrent.saveGameFileInfo(fileHandle, filename);
       nowCurrent.isDirty = true; // autosave is newer than the on-disk file and "not saved"
+      return null; // keep the recovery file while the game is unsaved
     } else {// Not using exiting auto save ...
       await parseAndCreateGame(fileHandle, filename, fileBridge, data, gamemgt.gameRef, 
                          {curGame: curgame, setGame: gamemgt.setGame, 
@@ -1346,7 +1320,7 @@ async function getFileGameCheckingAutoSave
                           setGames: gamemgt.setGames, getDefaultGame: gamemgt.getDefaultGame,
                           setDefaultGame: gamemgt.setDefaultGame})
     }
-    await appStorage.delete(autoSaveName); // used it or didn't but don't need it now
+    return await tryDeleteAutoSave(appStorage, autoSaveName); // opened the older file
   } else {// no auto saved file to worry about ...
     await parseAndCreateGame(fileHandle, filename, fileBridge, data, gamemgt.gameRef, 
                        {curGame: curgame, setGame: gamemgt.setGame, 
@@ -1355,15 +1329,16 @@ async function getFileGameCheckingAutoSave
                         setDefaultGame: gamemgt.setDefaultGame});
 
   }
+  return warning;
 } // getFileGameCheckingAutoSave()
 
-/// parseAndCreateGame
-/// Callers must be prepared for throws due to parsing and fileHandle/data mishap.
-/// createGameFromParsedGame can also throw after calling createGame (and setting current game).
-/// Errors before publishing a new game leave the existing game model intact.  After
-/// publication, callers need to discard the partially initialized game on failure.
-/// doOpenGetFileGame uses setLastCreatedGame to track the game for that cleanup.
-/// Takes curgame for messaging callbacks.
+/// parseAndCreateGame parses the SGF contents and creates a new current Game.  If fileHandle is
+/// non-null, read the contents from the file; otherwise, use data.  Browswers without filehandle
+/// support return the contents as a string, and autosave recovery from app storage receives the
+/// contents as a strig; hence data.  Callers must handle exceptions from reading, parsing, or
+/// creating the Game.  If an exception occurs after the new Game becomes current, use the Game
+/// recorded by setLastCreatedGame to remove the partially initialized Game and restore a consistent
+/// model.
 ///
 async function parseAndCreateGame (fileHandle: unknown, filename: string, fileBridge: FileBridge,  
                                    data: string, gameRef : React.MutableRefObject<Game>,
@@ -1381,10 +1356,10 @@ async function parseAndCreateGame (fileHandle: unknown, filename: string, fileBr
       data = tmp;
     else {
       //gameRef.current.message!.message(`Can't read file: ${(fileHandle as any).name}`);
-      throw new Error(`Can't read file: ${(fileHandle as any).name}`);
+      throw new Error(`Can't read file: ${filename}`);
     }
   } else if (data === "") {
-    throw new Error(`Eh?! fileHandle is null, data empty, wassup?! ${(fileHandle as any).name}`);
+    throw new Error(`File has no data: ${filename || "unnamed game"}`);
   }
   const pg = parseFileToMoves(data);
   const g = await createGameFromParsedGame(pg, cleanup.curGame, cleanup.setGame, 
@@ -1396,80 +1371,78 @@ async function parseAndCreateGame (fileHandle: unknown, filename: string, fileBr
   return g; 
 } // parseAndCreateGame()
 
-/// undoLastGameCreation cleans up current game and games list from adding a game that later threw
-/// due to not being able to fully open and ready first moves for rendering.
-///
-// function undoLastGameCreation (game: Game) {
-  
-//   (cleanup.getGames().findIndex((g) => g === curgame)) !== -1 ? 
-//         // TODO not impl, need more helpers passed down, like setgames
-//                               curgame : null
-// }
-
-
 ///
 //// Save Commands
 ///
 
 async function doWriteGameCmd ({ gameRef, bumpVersion, fileBridge, setLastCommand, getDefaultGame,
-                                 setDefaultGame, appStorageBridge }: CmdDependencies, flipped = false):
-    Promise<void> {
+                                 setDefaultGame, appStorageBridge, showMessage }: CmdDependencies,
+                                 flipped = false): Promise<void> {
   setLastCommand({ type: CommandTypes.NoMatter }); // Don't change behavior if repeatedly invoke.
   const g = gameRef.current;
-  // bind basename early before any save as or renaming to clean up autosave later
-  const priorAutoSaveName = g.filebase;
-  // Update model
-  g.saveCurrentComment();
-  // Do the save
-  const data = flipped ? g.buildSGFStringFlipped() : g.buildSGFString();
-  const hint = flipped ? "flipped-game-view.sgf" : (g.filename ?? "game.sgf");
-  const res = await fileBridge.save(flipped ? null : (g.saveCookie ?? null), hint, data);
-  if (! res) return; // user cancelled dialog when there was no saveCookie or filename.
-  if (! flipped) {
-    g.isDirty = false;
-    // if just saved default game, then it is no longer a default game
-    if (g === getDefaultGame()) setDefaultGame(null);
-    const { filename, cookie } = res;
-    // If saved file, remove any auto save
-    const autoSaveName = getAutoSaveName(priorAutoSaveName); 
-    if (await appStorageBridge.exists(autoSaveName))
-      await appStorageBridge.delete(autoSaveName); 
-    // Save file info, signal UI, and set focus ...
-    if (filename !== g.filename || cookie !== g.saveCookie) {
-      g.saveGameFileInfo(cookie, filename);
-    }
+  try {
+    g.saveCurrentComment();
+    const result = await saveGameToFile(g, fileBridge, appStorageBridge, getDefaultGame,
+                                        setDefaultGame, flipped ? "flipped-game-view.sgf" : 
+                                                                  (g.filename ?? "game.sgf"),
+                                        false, flipped);
+    if (result !== null && result.cleanupWarning !== null)
+      await showMessage(result.cleanupWarning);
+  } catch (err) {
+    await showMessage(`Could not ${flipped ? "save flipped view of" : "save"} ` +
+                      `${exhaustiveGameBasename(g)}.\n\n${errorDetail(err)}`);
+  } finally {
+    bumpVersion();
+    focusOnRoot();
   }
-  bumpVersion(); // update status area for is dirty and possible filename
-  focusOnRoot(); 
 } // doWriteGameCmd()
 
 async function saveAsCommand ({ gameRef, bumpVersion, fileBridge, setLastCommand, getDefaultGame,
-                                setDefaultGame,
-                                appStorageBridge }: CmdDependencies): Promise<void> {
+                                setDefaultGame, appStorageBridge, showMessage }: CmdDependencies):
+    Promise<void> {
   setLastCommand({ type: CommandTypes.NoMatter }); // Don't change behavior if repeatedly invoke.
   const g = gameRef.current;
-  // bind basename early before any save as or renaming to clean up autosave later
-  const priorAutoSaveName = g.filebase;
-  g.saveCurrentComment();
-  const data = g.buildSGFString();
-  const res = await fileBridge.saveAs(g.filename ?? "game.sgf", data);
-  if (! res) return; // cancelled
-  g.isDirty = false;
-  // if just saved default game, then it is no longer a default game
-  if (g === getDefaultGame()) setDefaultGame(null);
-  // delete autosave file
-  const { filename, cookie } = res;
-  // If saved file, remove any auto save
-  const autoSaveName = getAutoSaveName(priorAutoSaveName); 
-  if (await appStorageBridge.exists(autoSaveName))
-    await appStorageBridge.delete(autoSaveName); 
-  // Save to model, signal UI, and focus
-  if (filename !== g.filename || cookie !== g.saveCookie) {
-    g.saveGameFileInfo(cookie, filename); 
+  try {
+    g.saveCurrentComment();
+    const result = await saveGameToFile(g, fileBridge, appStorageBridge, getDefaultGame,
+                                       setDefaultGame, g.filename ?? "game.sgf", true);
+    if (result !== null && result.cleanupWarning !== null)
+      await showMessage(result.cleanupWarning);
+  } catch (err) {
+    await showMessage(`Could not Save As for ${exhaustiveGameBasename(g)}.\n\n${errorDetail(err)}`);
+  } finally {
+    bumpVersion();
+    focusOnRoot();
   }
-  bumpVersion();
-  focusOnRoot(); 
 } // saveAsCommand()
+
+
+/// saveGameToFile shares serialization, writing, and successful-save bookkeeping across the Save
+/// commands, the dirty-game prompt, and saving games before application close.  The caller must
+/// save the current comment first if g is the current Game.  Returns null if the user cancels
+/// saving, and throws if serialization or writing fails.  On success, returns an object whose
+/// cleanupWarning property is non-null if removing the autosave failed.  suggestedName is the
+/// suggested filename, saveAs forces choosing a destination, and flipped saves an exported view
+/// without changing the Game's file association or dirty state.
+///
+async function saveGameToFile (
+    g: Game, fileBridge: FileBridge, appStorage: AppStorageBridge,
+    getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void,
+    suggestedName: string, saveAs: boolean, flipped = false):
+    Promise<{cleanupWarning: string | null} | null> {
+  const autoSaveName = getAutoSaveName(g.filebase);
+  const data = flipped ? g.buildSGFStringFlipped() : g.buildSGFString();
+  const result = saveAs ? await fileBridge.saveAs(suggestedName, data) :
+                 await fileBridge.save(flipped ? null : g.saveCookie, suggestedName, data);
+  if (result === null) return null;
+  if (flipped) return {cleanupWarning: null};
+  // Publish the successful write before attempting recovery-file cleanup.
+  g.saveGameFileInfo(result.cookie, result.filename);
+  g.isDirty = false;
+  if (g === getDefaultGame()) setDefaultGame(null);
+  g.onChange();
+  return {cleanupWarning: await tryDeleteAutoSave(appStorage, autoSaveName)};
+}
 
 ///
 //// App Closing Saving and Cleanups
@@ -1517,32 +1490,19 @@ async function saveGameBeforeClose (
     g: Game, fileBridge: FileBridge, appStorageBridge: AppStorageBridge,
     getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void):
     Promise<boolean> {
-  // bind basename early before any save as or renaming to clean up autosave later
-  const priorAutoSaveName = g.filebase;
   try {
-    if (g.saveCookie !== null && g.filename !== null && g.filename !== "") {
-      await fileBridge.save(g.saveCookie, g.filename, g.buildSGFString());
-      g.isDirty = false;
-      // if (g === getDefaultGame()) setDefaultGame(null);   if can call save, this is not default
-      const autoSaveName = getAutoSaveName(priorAutoSaveName);
-      if (await appStorageBridge.exists(autoSaveName))
-        await appStorageBridge.delete(autoSaveName);
-      return true;
-    }
-    // No file handle or filename is stashed, so prompt for a name.
-    const suggestedFilename = g.filename !== null && g.filename !== undefined && g.filename !== "" ?
-                              g.filename :
-                              "game01.sgf";
-    const tmp = await fileBridge.saveAs(suggestedFilename, g.buildSGFString());
-    if (tmp === null) return false;
-    g.saveGameFileInfo(tmp.cookie, tmp.filename);
-    g.isDirty = false;
-    if (g === getDefaultGame()) setDefaultGame(null);
-    const autoSaveName = getAutoSaveName(priorAutoSaveName);
-    if (await appStorageBridge.exists(autoSaveName))
-      await appStorageBridge.delete(autoSaveName);
-    return true;
-  } catch {
+    const saveAs = g.saveCookie === null || g.filename === null || g.filename === "";
+    const suggestedName = g.filename !== null && g.filename !== "" ? g.filename : "game01.sgf";
+    const result = await saveGameToFile(g, fileBridge, appStorageBridge, getDefaultGame,
+                                       setDefaultGame, suggestedName, saveAs);
+    // Cleanup warnings were logged; they do not prevent closing after a successful write.
+    return result !== null;
+  } catch (err) {
+    const detail = `Could not save ${exhaustiveGameBasename(g)}.  ` +
+                   `The application will remain open.\n\n${errorDetail(err)}`;
+    console.error(detail);
+    // Do not wait for the user to dismiss a renderer dialog before replying to main.
+    void g.message!.message(detail).catch(console.error);
     return false;
   }
 }
@@ -1747,18 +1707,14 @@ function gameInfoCmd (curgame: Game, showGameInfo: () => void) {
 /// dialog in this version, can simplify, and if dialog need to pass all the dependencies.
 ///
 async function closeGameCmd (game: Game, deps: CmdDependencies): Promise<void> {
-  const lastcmd = deps.getLastCommand(); // need to do this for checkDirtySave which may change
   deps.setLastCommand({ type: CommandTypes.NoMatter }); // last command kind
   // checkDirtySave will set default game to null if we save the default game, but if we're saving
   // default game here, then we're about to close it and set it to null anyway.  If we need a new
   // one, then blow we make and set it.
-  await checkDirtySave(game, deps.fileBridge,lastcmd, deps.setLastCommand, 
-                       deps.appStorageBridge, deps.getDefaultGame, deps.setDefaultGame, 
-                       true, // delete auto save file regardless of whether user saves current game
-                       deps.showMessage!, 
-                       () => Promise.resolve()); // don't need user activation context
-  // continue function here, no prompting user or awaiting, so don't need to pack into above lambda
-  await removeGame(deps, game);
+  await checkDirtySave(game, deps.fileBridge, deps.appStorageBridge, deps.getDefaultGame, deps.setDefaultGame,
+                       true, // closing; a real save failure must leave the game open
+                       deps.showMessage!,
+                       () => removeGame(deps, game)); // only remove if continuation runs
 }
 
 /// removeGame used in closeGameCmd and doOpenGetFileGame for cleanup.
@@ -1790,7 +1746,7 @@ async function removeGame
   // Either game is not current (no MRU fuss), or we just set up current game and games list.
   games = deps.getGames();
   const idx = games.indexOf(game);
-  deps.setGames(games.slice(0, idx).concat(games.slice(idx + 1)));
+  if (idx !== -1) deps.setGames(games.slice(0, idx).concat(games.slice(idx + 1)));
 }
 
 ///
@@ -1887,17 +1843,47 @@ const UNNAMED_AUTOSAVE_TIMEOUT_HOURS = 12;
 const AUTOSAVE_APPSTORAGE_GC_DAYS = 7;  // 3?
 
 /// maybeAutoSave saves the current comment to the model, builds the SGF string, and writes it to
-/// the app storage.  This is lighterweight than the C# version where it shared normal writing code
-/// and optionally didn't save the games file info
+/// the app storage.  Returns true only when a recovery file was written.  Leaves the game dirty
+/// and reports failures without throwing out of a timer or shutdown callback.
 ///
-async function maybeAutoSave (g: Game, appStorageBridge: AppStorageBridge): Promise<void> {
-  if (! g.isDirty) return;
-  g.saveCurrentComment();
-  // NOTE: buildSGFString updates game's parsedGame; it is safe to call here by design. 
-  const data = g.buildSGFString();
+async function maybeAutoSave (g: Game, appStorageBridge: AppStorageBridge,
+                              reportWarning?: (warning: string | null) => void): Promise<boolean> {
   const name = getAutoSaveName(g.filebase);
-  // don't set isDirty to false because didn't dave user's file
-  await appStorageBridge.writeText(name, data); // OPFS or fallback (localStorage)
+  try {
+    if (g.saveCurrentComment()) g.onChange();
+    if (! g.isDirty) return false;
+    const data = g.buildSGFString();
+    // Don't set isDirty to false because we did not save the user's file.
+    await appStorageBridge.writeText(name, data); // OPFS or fallback (localStorage)
+    reportWarning?.(null);
+    return true;
+  } catch (err) {
+    const detail = `Autosave failed for ${exhaustiveGameBasename(g)}.  Save your game manually.\n${errorDetail(err)}`;
+    console.error(detail);
+    // Persistent status warning, not a repeated modal that interrupts editing or file picking.
+    // Shutdown callers omit the callback; their final autosave is best effort.
+    reportWarning?.(detail);
+    return false;
+  }
+}
+
+/// tryDeleteAutoSave handles recovery-file cleanup separately from the operation that prompted it.
+/// Failure is a warning, never a reason to undo an otherwise successful file write or open.
+///
+async function tryDeleteAutoSave (appStorage: AppStorageBridge, name: string): Promise<string | null> {
+  try {
+    if (await appStorage.exists(name) && ! await appStorage.delete(name))
+      throw new Error("Could not delete the recovery file.");
+    return null;
+  } catch (err) {
+    const warning = `Could not remove autosave ${name}.\n\n${errorDetail(err)}`;
+    console.warn(warning);
+    return warning;
+  }
+}
+
+function errorDetail (err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /// getAutoSaveName:

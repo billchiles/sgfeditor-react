@@ -16,7 +16,8 @@ export const fileBridgeElectron: FileBridge = {
   async save (cookie: unknown | null, suggestedName: string, data: string) {
     // If we already have a target (cookie is a path string), write in place
     if (typeof cookie === "string" && cookie !== "") {
-      await window.electron!.writeText(cookie, data);
+      if (! await window.electron!.writeText(cookie, data))
+        throw new Error(`Could not write ${cookie}.`);
       return { filename: cookie, cookie };
     }
     // Otherwise, fall back to Save As
@@ -26,7 +27,8 @@ export const fileBridgeElectron: FileBridge = {
   async saveAs (suggestedName: string, data: string) {
     const path = await window.electron?.pickSaveFile(suggestedName);
     if (!path) return null;
-    await window.electron!.writeText(path, data);
+    if (! await window.electron!.writeText(path, data))
+      throw new Error(`Could not write ${path}.`);
     return { filename: path, cookie: path };
   },
 

@@ -21,21 +21,18 @@
 ///    the dialog region; this component assumes your <Modal> already handles those concerns.
 ///  - Esc triggers Modal.onClose() -> resolve(false); onClose() should be wired in the shell to
 ///    clear dialog state.
-///  - If onPrimaryClick/onSecondaryClick throws, we *still* resolve and close; prefer to surface
-///    errors inside the callback (e.g., toast) or wrap with try/catch and conditionally resolve.
+///  - A thrown callback rejects the dialog promise and closes that request.  The caller handles
+///    the error, and a continuation may open a follow-up dialog without losing that request.
 /// END TO END
 ///    User hits Open… -> button calls openSGF, keybinding calls doOpenButtonCmd -> calls 
-///       checkDirtySave(g, fileBridge, lastCmd, setLastCommand, message, continuation).
+///       checkDirtySave(g, fileBridge, ..., message, continuation).
 ///    Saves the comment into the model.
-///    If the game is dirty and didn't just say no to saving (LastCommand SavePromptHack cookie), it
-///       shows MessageDialog through message(text, { primary, secondary, onConfirm, onCancel }).
-///    OnConfirm click (“Save”): inside the click handler it saves (using save or saveAs), clears 
-///       isDirty, then calls your continuation to proceed (e.g., open picker).
-///    OnCancel click (“Don’t Save”): inside the click handler it sets SavePromptHack to tolerate 
-///       the browser timing quirk, then calls the continuation.
-///    Esc/overlay close: opts.onCancel runs the continuation and then resolve(false).
-///    If the game is not dirty (or just said no to saving in LastCommand), it skips the dialog and
-///    cleans up autosave, then your caller just runs the flow that launches the picker. 
+///    If the game is dirty, it shows MessageDialog through message(text, { primary, secondary,
+///       onConfirm, onCancel }).
+///    OnConfirm click (“Save”): saves using save or saveAs, clears isDirty only on success, then
+///       calls the continuation.  Actual failure when closing a game does not run the continuation.
+///    OnCancel click (“Don’t Save”) or Esc: opts.onCancel runs the continuation and resolves false.
+///    If the game is not dirty, checkDirtySave skips the dialog and invokes the continuation.
 ///
 /// USAGE
 /// 1) Plain confirm (boolean only)
@@ -91,6 +88,8 @@ export type MessageRequest = {
   text: string; // message body (supports \n via whitespace-pre-wrap)
   opts?: ConfirmOptions;
   resolve: (val: boolean) => void;
+  // error handler supplied by new Promise in message function in App.tsx
+  reject: (reason: unknown) => void; 
 };
 
 export default function MessageDialog ({ open, message, onClose, }: 
@@ -98,15 +97,29 @@ export default function MessageDialog ({ open, message, onClose, }:
                                          onClose: () => void; }) {
   // Used to set focus on the primary action
   const okRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => { if (open) okRef.current?.focus(); }, [open]);
+  const handledRequest = useRef<MessageRequest | null>(null);
+  useEffect(() => { if (open) okRef.current?.focus(); }, [open, message]);
   if (!open || !message) return null;
-  const { text, opts, resolve } = message;
+  const { text, opts, resolve, reject } = message;
+  // Click, repeated clicks and Escape all share this guard.  Invoke the callback in the click
+  // handler before yielding, so native file pickers still see the user gesture.
+  const finish = async (confirmed: boolean) => {
+    if (handledRequest.current === message) return;
+    handledRequest.current = message;
+    try {
+      await (confirmed ? opts?.onConfirm?.() : opts?.onCancel?.());
+      resolve(confirmed);
+    } catch (err) {
+      reject(err);
+    } finally {
+      onClose(); // App only closes this request, not one opened by the callback.
+    }
+  };
   const primary = opts?.primary ?? "OK";
   const secondary = opts?.secondary ?? "Cancel";
   const title = opts?.title;
   return (
-    <Modal open={open} onClose={ async () => { try { await opts?.onCancel?.(); }
-                                               finally {resolve(false); onClose();}}}
+    <Modal open={open} onClose={() => { void finish(false); }}
       // Ask Modal to make the outer white panel a bit roomier.
       // Modal uses: { background:'#fff', borderRadius:12, padding:16, width:'min(520px,92vw)' }
       // We safely override padding/width here without adding a second white container.
@@ -131,14 +144,12 @@ export default function MessageDialog ({ open, message, onClose, }:
           <button ref={okRef}  autoFocus
                   style={{ padding: '8px 14px', borderRadius: 10, border: '1px solid #d1d5db',
                            background: 'white', cursor: 'pointer', maxWidth: '100%', }}
-                  onClick={async () => { try { await opts?.onConfirm?.(); }
-                                         finally { resolve(true); onClose(); }}} >
+                  onClick={() => { void finish(true); }} >
             {primary}
           </button>
           <button style={{ padding: '8px 14px', borderRadius: 10, border: '1px solid #d1d5db',
                            background: 'white', cursor: 'pointer', maxWidth: '100%', }}
-                  onClick={async () => { try { await opts?.onCancel?.(); }
-                                         finally { resolve(false); onClose(); }}} >
+                  onClick={() => { void finish(false); }} >
             {secondary}
           </button>
         </div>

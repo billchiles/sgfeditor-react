@@ -7,6 +7,9 @@ export type OpenResult = {
   cookie?: unknown; // whatever platform needs, such as file handle or storage file
 } | null;
 
+/// File pickers and saves resolve to null on user cancellation and reject on actual IO errors.
+/// Browser download fallback reports initiating the download, not confirmed disk persistence.
+///
 export interface FileBridge {
   open (): Promise<OpenResult>;
   // Save to an existing target if cookie is recognized by the platform.

@@ -13,96 +13,78 @@ import type { FileBridge, AppStorageBridge, KeyBindingBridge as KeyBindingBridge
 const hasFS = typeof window !== "undefined" && "showOpenFilePicker" in window;
 
 export const browserFileBridge: FileBridge = {
-  async open(): Promise<OpenResult> {
+  async open (): Promise<OpenResult> {
     // Chromium File System Access API
     if (hasFS) {
+      let handle: FileSystemFileHandle;
       try {
-        const [handle] = await (window as any).showOpenFilePicker({
+        [handle] = await (window as any).showOpenFilePicker({
           types: [{ description: "SGF", accept: { "text/plain": [".sgf", ".txt"] } }],
           excludeAcceptAllOption: false,
           multiple: false,
         });
-        const file = await handle.getFile();
-        const data = await file.text();
-        return { path: (handle as any).name ?? file.name, data, cookie: handle };
-      } catch (err: any) {
-          // User cancelled (AbortError) or similar -> treat as no-op
-          return null;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return null;
+        throw err;
       }
+      const file = await handle.getFile();
+      const data = await file.text();
+      return { path: handle.name ?? file.name, data, cookie: handle };
     }
     // Fallback: <input type="file">
-    return await new Promise<OpenResult>((resolve) => {
-      // resolve is provided by js to complete the promise.  Resolve takes a result value.
-      // Js also provides a reject function that takes an error argument.
-      // We don't use reject because we just return null for any errors.
-      // FileReader.onload calls resolve(reader.result) to pass the file contents to a promise.then()
+    // JS provides resolve and reject functions to complete the promise.  The lambda executes
+    // immediately to set up the input element and its event handlers.  Later, onchange reads the
+    // selected file and calls resolve with the result.  If reading the file fails, call reject so
+    // the caller's await throws the exception.  If the user cancels the file picker, oncancel calls
+    // resolve with null.
+    return await new Promise<OpenResult>((resolve, reject) => {
+      // Cancel resolves to null; reading failures reject the enclosing promise.
       const input = document.createElement("input");
       input.type = "file";
       input.accept = ".sgf,text/plain";
       input.onchange = async () => {
         const file = input.files?.[0];
         if (!file) return resolve(null);
-        const data = await file.text();
-        resolve({ path: file.name, data });
+        try {
+          const data = await file.text();
+          resolve({ path: file.name, data });
+        } catch (err) {
+          reject(err);
+        }
       };
+      input.oncancel = () => resolve(null);
       input.click();
     });
   },
 
-  async save(cookie: unknown | null, suggestedName: string, data: string): 
+  async save (cookie: unknown | null, suggestedName: string, data: string): 
       Promise<{ filename: string; cookie: unknown | null } | null> {
     // If we have a file handle, don't prompt user for name.
     // if (hasFS && cookie && typeof (cookie as any).createWritable === "function") {
     if (hasFS && cookie && (cookie as any).createWritable) {
       const handle = cookie as FileSystemFileHandle;
-      const w = await handle.createWritable();
-      await w.write(data);
-      await w.close();
+      await writeFileHandle(handle, data);
       const name = (handle as any).name ?? ""; 
       return { filename: name, cookie: handle };
     }
-    // Otherwise, prompt user if can for where to write.
-    if (hasFS) {
-      try {
-        const handle: FileSystemFileHandle = await (window as any).showSaveFilePicker({
-          suggestedName,
-          types: [{ description: "SGF", accept: { "text/plain": [".sgf"] } }], });
-        const w = await handle.createWritable();
-        await w.write(data);
-        await w.close();
-        const name = (handle as any).name ?? suggestedName;
-        return { filename: name, cookie: handle };
-      } catch (err: any) {
-        // Cancelled -> null
-        return null;
-      }
-    }
-    // Fallback: no handle support -> download
-    const a = document.createElement("a");
-    const url = URL.createObjectURL(new Blob([data], { type: "text/plain" }));
-    a.href = url;
-    a.download = suggestedName;
-    a.click();
-    // Revoke the blob URL on the next tick so the click has time to start navigation.
-    setTimeout(() => URL.revokeObjectURL(url), 0);
-    return { filename: suggestedName, cookie: null };
+    // Otherwise, prompt for where to write (or download in older browsers).
+    return this.saveAs(suggestedName, data);
   },
 
-  async saveAs(suggestedName: string, data: string): 
+  async saveAs (suggestedName: string, data: string): 
       Promise<{ filename: string; cookie: unknown | null } | null> {
     if (hasFS) {
+      let handle: FileSystemFileHandle;
       try {
-        const handle: FileSystemFileHandle = await (window as any).showSaveFilePicker({
+        handle = await (window as any).showSaveFilePicker({
           suggestedName,
           types: [{ description: "SGF", accept: { "text/plain": [".sgf"] } }], });
-        const w = await handle.createWritable();
-        await w.write(data);
-        await w.close();
-        const name = (handle as any).name ?? suggestedName;
-        return { filename: name, cookie: handle };
-      } catch (err: any) {
-        return null; // user canceled
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return null;
+        throw err;
       }
+      await writeFileHandle(handle, data);
+      return { filename: handle.name ?? suggestedName, cookie: handle };
     }
     // Fallback: download (no persistent cookie possible)
     const a = document.createElement("a");
@@ -116,60 +98,53 @@ export const browserFileBridge: FileBridge = {
   },
 
   // async pickOpenFile(accept: string[] = [".sgf", ".txt"]): 
-  async pickOpenFile(): 
+  async pickOpenFile (): 
       Promise<{ cookie: unknown; filename: string } | null> {
     if (hasFS) {
+      let handle: FileSystemFileHandle;
       try {
-        const [handle]: FileSystemFileHandle[] = await (window as any).showOpenFilePicker({
-          // gpt5 generated this line, but I commented it out so that open and pickOpen were the same.
-          //    types: [{ description: "SGF", accept: { "application/octet-stream": accept, "text/plain": accept }}],
-          // pickOpenFile param list was: accept: string[] = [".sgf", ".txt"]
+        [handle] = await (window as any).showOpenFilePicker({
+          // gpt5 generated this line, but I commented it out so that open and pickOpen were the
+          // same.  types: [{ description: "SGF", accept: { "application/octet-stream": accept,
+          // "text/plain": accept }}], pickOpenFile param list was: accept: string[] = [".sgf",
+          // ".txt"]
           types: [{ description: "SGF", accept: { "text/plain": [".sgf", ".txt"] } }],
           excludeAcceptAllOption: false,
           multiple: false,});
-        const file = await handle.getFile();
-        //return { cookie: handle, filename: path ?? "unknown" };
-        return { cookie: handle, filename: (handle as any).name ?? file.name };
-      } catch {
-        return null;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return null;
+        throw err;
       }
+      const file = await handle.getFile();
+      //return { cookie: handle, filename: path ?? "unknown" };
+      return { cookie: handle, filename: handle.name ?? file.name };
     }
     return null;
-    // One gpt5 version generated return null here, but that's ambiguous with the user cancelling.
-    // Fallback cannot return a cookie; just prompt and return the picked name (best-effort)
-    // return new Promise((resolve) => {
-    //   const input = document.createElement("input");
-    //   input.type = "file";
-    //   input.accept = ".sgf,text/plain";
-    //   input.onchange = () => {
-    //     const f = input.files?.[0];
-    //     if (!f) return resolve(null);
-    //     resolve({ cookie: null, filename: f.name ?? "unknown" });
-    //   };
-    //   input.click();
-    // });
   },
 
   // async pickSaveFile(suggestedName = "game01.sgf", accept: string[] = [".sgf"]):
-  async pickSaveFile(suggestedName = "game01.sgf"):
+  async pickSaveFile (suggestedName = "game01.sgf"):
     Promise<{ cookie: unknown; filename: string } | null> {
     if (hasFS) {
+      let handle: FileSystemFileHandle;
       try {
-        const handle: FileSystemFileHandle = await (window as any).showSaveFilePicker({
+        handle = await (window as any).showSaveFilePicker({
           suggestedName,
-          // types: [{ description: "Files", accept: { "application/octet-stream": accept, "text/plain": accept } }],
+          // types: [{ description: "Files", accept: { "application/octet-stream": accept,
+          // "text/plain": accept } }],
           types: [{ description: "SGF", accept: { "text/plain": [".sgf"] } }], });
-        const file = await handle.getFile();
-        return { cookie: handle, filename: file.name ?? suggestedName };
-      } catch {
-        return null;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return null;
+        throw err;
       }
+      const file = await handle.getFile();
+      return { cookie: handle, filename: file.name ?? suggestedName };
     }
     // OLD COMMENT: Fallback has no real save picker; we only “suggest” a name and return it
     return null; //{ cookie: null, filename: suggestedName };
   },
 
-  async readText(cookie: unknown): Promise<string | null> {
+  async readText (cookie: unknown): Promise<string | null> {
     const h = cookie as any;
     if (h && typeof h.getFile === "function") {
       const f = await h.getFile();
@@ -178,7 +153,7 @@ export const browserFileBridge: FileBridge = {
     return null; // unsupported or no handle
   },
 
-  canPickFiles(): boolean {
+  canPickFiles (): boolean {
       return hasFS;
     },
 
@@ -196,6 +171,20 @@ export const browserFileBridge: FileBridge = {
 
 }; // browserFileBridge
 
+
+/// writeFileHandle commits the file on close.  If writing or closing fails, try to abort the
+/// temporary writable stream and propagate the original error rather than reporting cancellation.
+///
+async function writeFileHandle (handle: FileSystemFileHandle, data: string): Promise<void> {
+  const w = await handle.createWritable();
+  try {
+    await w.write(data);
+    await w.close();
+  } catch (err) {
+    try { await w.abort(); } catch { /* stream may already have closed or aborted */ }
+    throw err;
+  }
+}
 
 ///
 //// App Storage Bridge
@@ -223,9 +212,7 @@ class OpfsStorage implements AppStorageBridge {
   async writeText (name: string, text: string): Promise<void> {
     const dir = await this.getFolder();
     const fh = await dir.getFileHandle(name, { create: true });
-    const w = await fh.createWritable();
-    await w.write(text);
-    await w.close();
+    await writeFileHandle(fh, text);
   }
 
   async readText (name: string): Promise<string | null> {
@@ -254,8 +241,9 @@ class OpfsStorage implements AppStorageBridge {
       const dir = await this.getFolder();
       await dir.getFileHandle(name, { create: false });
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "NotFoundError") return false;
+      throw err;
     }
   }
 
@@ -305,7 +293,7 @@ class LocalStorageStorage implements AppStorageBridge {
   async writeText(name: string, text: string): Promise<void> {
     localStorage.setItem(this.key(name), text);
     // Keep a tiny meta record for fallback stores (no native timestamp).
-    localStorage.setItem(`${this.prefix}${name}:meta`, Date.now.toString());
+    localStorage.setItem(`${this.prefix}${name}:meta`, Date.now().toString());
   }
 
   async readText(name: string): Promise<string | null> {
@@ -329,11 +317,8 @@ class LocalStorageStorage implements AppStorageBridge {
     if (v === null) return null;
     const metaRaw = localStorage.getItem(`${this.prefix}${name}:meta`);
     if (metaRaw) {
-      try {
-        return parseInt(metaRaw, 10);
-      } catch {
-        return null;
-      }
+      const timestamp = parseInt(metaRaw, 10);
+      return Number.isNaN(timestamp) ? null : timestamp;
     }
     return null;
   }

@@ -42,13 +42,23 @@ ipcRenderer.on("app:open-file", (_event, filePath: string) => {
 });
 
 ipcRenderer.on("app:query-close-state", async () => {
-  const payload = closeStateHandler ? closeStateHandler() : { dirtyCount: 0, dirtyFilenames: [] };
-  ipcRenderer.send("app:query-close-state-result", payload);
+  try {
+    const payload = closeStateHandler ? closeStateHandler() : null;
+    ipcRenderer.send("app:query-close-state-result", payload);
+  } catch (err) {
+    console.error(err);
+    ipcRenderer.send("app:query-close-state-result", null);
+  }
 });
 
 ipcRenderer.on("app:save-before-close", async () => {
-  const ok = saveBeforeCloseHandler ? await saveBeforeCloseHandler() : true;
-  ipcRenderer.send("app:save-before-close-result", ok);
+  try {
+    const ok = saveBeforeCloseHandler ? await saveBeforeCloseHandler() : false;
+    ipcRenderer.send("app:save-before-close-result", ok);
+  } catch (err) {
+    console.error(err);
+    ipcRenderer.send("app:save-before-close-result", false);
+  }
 });
 
 ipcRenderer.on("app:discard-autosave-before-close", async () => {

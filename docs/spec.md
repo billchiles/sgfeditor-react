@@ -557,19 +557,17 @@ In edit mode:
 
 ### Switching games and dirty state
 
-When switching games (MRU rotation, open new file):
+When opening or creating a game while the current game is dirty:
 
-* If current game is dirty:
-  * user is prompted Save / Don’t Save / Cancel
-
-* If user chooses:
-  * Save → autosave deleted
-  * Don’t Save → autosave retained
+* User is prompted Save / Don’t Save.
+* Successful Save → autosave cleanup attempted.
+* Don’t Save or cancelled Save As → autosave retained.
 
 ### Difference from app close
 
-* Switching games preserves autosave (user may return)
-* App close deletes autosave (user is explicitly discarding session)
+* Switching games preserves unsaved games and their autosaves (user may return).
+* App close deletes dirty games' autosaves only when the user explicitly discards changes;
+  successful saves clean up their own autosaves.
 
 ---
 
@@ -779,7 +777,7 @@ Most commands, especially those that change position/tree/file/game, call `exitE
 #### MessageDialog (confirm with optional in-click actions)
 * API: `confirmMessage(text, opts?: { title?, primary?, secondary?, onConfirm?, onCancel? }) → Promise<boolean>`
 * **Transient user activation**: If a native file picker must open as a consequence of the choice, run it **inside** the button’s onClick (`onConfirm`/`onCancel`) so the browser treats it as user-initiated. Avoid calling pickers after `await` returns (old checkDirtySave legacy code).
-* Primary button autofocus; `Esc`/overlay resolve `false` and may call `onCancel`.
+* Primary button autofocus; `Esc` invokes `onCancel` and resolves `false`.  Each request invokes at most one callback, rejects on callback failure, and does not close a subsequent message opened by that callback.
 
 #### NewGameDialog
 * Wrapped in a `<form>` so **Enter == Create**; `Esc` cancels.
@@ -863,16 +861,18 @@ This avoids platform-specific path issues (Electron full paths vs browser handle
 
 Autosave must be deleted when:
 
-* user performs explicit Save / Save As
-* user closes app and chooses:
-  * Don’t Save
-  * Cancel
-* app confirms clean shutdown
+* user successfully performs explicit Save / Save As (not Save Flipped)
+* user closes a dirty game or the app and chooses Don’t Save
+
+Cancellation or actual save failure does not delete recovery data.  A successful write updates the file identity and clears dirty before attempting autosave cleanup; cleanup failure is a separate warning.
 
 Autosave may remain when:
 
 * user switches games (open / MRU rotation)
 * user declines save during game switch
+* user recovers an autosave (keep it until successful explicit save or deliberate discard)
+* loading recovery fails (discard a partially created Game, not the recovery file)
+* autosave fails (retain dirty state, warn in status area; shutdown autosave is best effort)
 
 ### Renderer ownership
 
@@ -883,9 +883,9 @@ Main process never manipulates autosave files directly.
 
 Open SGF file flow:
 
-  1. `checkDirtySave` → prompt to Save/Discard/Cancel; if Save, run `saveSgf`.
-  2. `fileBridge.open` → parse → model from parsed tree.
-  3. If matching autosave exists with newer timestamp, prompt: “Use autosave?” If yes, mark **dirty**.
+  1. `checkDirtySave` → optional Save/Don't Save prompt; await the save and run the continuation at most once (sync or async).  Cancelling Save As continues without saving.  Actual save failure reports an error; New/Open can proceed if the user chooses Continue without Saving, but Close Game must leave the game open.
+  2. Picker/file read → parse → model from parsed tree.  Cancellation is a no-op; IO failure is reported.
+  3. If matching autosave exists with newer or unknown timestamp, prompt whether to recover it.  If yes, mark **dirty** and keep recovery data.
 
 Save game/file flow:
 
@@ -1015,6 +1015,8 @@ main process and requires coordination with the renderer.
      * Unnamed games are saved last so any Save As dialogs happen at the end
      * Each successful save cleans up that game's residual autosave
      * If save fails or user cancels Save As → abort close and keep autosaves for unsaved games
+     * A missing/failed dirty-state query or unconfirmed save does not authorize closing.
+       Repeated close events during the handshake are ignored until main approves closing.
 
    * **Don’t Save**
      * IPC: `app:discard-autosave-before-close`
