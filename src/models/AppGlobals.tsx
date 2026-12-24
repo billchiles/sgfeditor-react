@@ -930,7 +930,7 @@ async function handleKeyPressed (deps: CmdDependencies, e: KeyboardEvent) {
     e.preventDefault();
     e.stopPropagation();
     if (curgame.canPaste()) {
-      await curgame.pasteMove();
+      await curgame.pasteMoveSameGame();
       curgame.exitEditMode();
     }
     else

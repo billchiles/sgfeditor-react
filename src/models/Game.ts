@@ -1634,11 +1634,10 @@ readyUnrenderedAdornments (move: Move): void {
   ///
  
   /// canPaste -- Command Entry Point
-  /// returns whether there is a cut sub tree, but it does not check whether the cut tree 
-  /// can actually be pasted at the current move.  It ignores whether the right move color will 
-  /// follow the current move, which pasteMove allows, but this does not check whether all the moves
-  /// will occupy open board locations, which pasteMove requires.
-  /// Could be called cutMoveExists.
+  /// returns whether there is a cut sub tree, but it does not check whether the cut tree can
+  /// actually be pasted at the current move.  pasteMoveFromGame checks whether the first move can
+  /// be pasted (for example, not pasting two moves of the same color adjacently), but does not
+  /// check if every move will now occupy an open position on the board.
   ///
   public canPaste (): boolean {
     return this._cutMove !== null;
@@ -1707,13 +1706,27 @@ readyUnrenderedAdornments (move: Move): void {
     }
   }
 
-  /// pasteMove -- Command Entry Point
-  /// makes this._cutMove be the next move of the current move displayed.  This does not 
-  /// check consistency of all moves in sub tree since which would involve replaying them all.  
-  /// It does check a few things with the first cut move.
+  /// pasteMoveSameGame -- Command Entry Point
+  /// Pastes this game's cut sub tree after the current move.
   ///
-  public async pasteMove (): Promise<void> {
-    const cutmove = this._cutMove;
+  public async pasteMoveSameGame (): Promise<void> {
+    await this.pasteMoveFromGame(this);
+  }
+
+  /// pasteMoveOtherGame -- Command Entry Point
+  /// Pastes from another open game, choosing first in MRU with a cut move.
+  ///
+  public async pasteMoveOtherGame (other: Game): Promise<void> {
+    await this.pasteMoveFromGame(other);
+  }
+
+  /// pasteMoveFromGame checks whether the first cut move can be pasted (open board position,
+  /// opposite color of current move, etc), and inserts a fresh parser-style copy of the sub tree.
+  /// This does not check if all moves in the sub tree occur at open board positions since that
+  /// would involve replaying them all.
+  ///
+  private async pasteMoveFromGame (sourceGame: Game): Promise<void> {
+    const cutmove = sourceGame._cutMove;
     debugAssert(cutmove !== null, "There is no cut sub tree to paste.");
     if (! cutmove.isEditNode && cutmove.color !== this.nextColor) {
       await this.message?.message("Cannot paste cut move that is same color as current move.");
@@ -1726,10 +1739,12 @@ readyUnrenderedAdornments (move: Move): void {
       return;
     }
     if (await this.pasteMoveNextConflict(cutmove)) return;
-    await this.pasteMoveInsert(cutmove); // Updates model, signals UI, and sets this._cutMove to null.
-    // this.onChange();
-    // this.onTreeLayoutChange();
-    // this.onTreeHighlightChange();
+    // "Serialize" the cut sub tree to parser-output Moves, even within the same game, so we do not
+    // reuse its Move objects or board-context-dependent capture stones and edit node bookkeeping
+    // lists.
+    const head = genParserOutputMoves(cutmove, this.board.size);
+    liftPropertiesToMove(head); // Need the head's Move properties for insertion.
+    await this.pasteMoveInsert(head, sourceGame === this);
   }
 
   /// pasteMoveNextConflict takes a move representing a cut move and checks that it does not 
@@ -1752,19 +1767,21 @@ readyUnrenderedAdornments (move: Move): void {
       error = (this.firstMove !== null && // check if first move is at the same place
                this.firstMove.row === new_move.row && this.firstMove.column === new_move.column);
     if (error) {
-      await this.message?.message("You pasted a move that conflicts with a next move of the current move.");
+      await this.message?.message(
+        "You pasted a move that conflicts with a next move of the current move.");
       return true;
     }
     return false;
   }
 
-  /// PasteMoveInsert take a move representing a cut move and does the work of inserting the move
-  /// into the game model.  This assumes new_move is not in conflict with a move on the board, which
-  /// is necessary; otherwise, CheckSelfCaptureNoKill throws.  new_move must be readyForRendering.
+  /// pasteMoveInsert takes the copied head of a cut sub tree and inserts it into the game model.
+  /// This assumes new_move is not in conflict with a move on the board, which is necessary;
+  /// otherwise, checkSelfCaptureNoKill throws.  new_move must be lifted but not yet readied for
+  /// rendering.  sameGame indicates whether to clear this game's cut buffer on insertion.
   ///
-  private async pasteMoveInsert (new_move: Move): Promise<void> {
-    // If CheckSelfCaptureNoKill returns false, then it updates cutMove to have dead
-    // stones hanging from it so that calling DoNextButton below removes them.
+  private async pasteMoveInsert (new_move: Move, sameGame: boolean): Promise<void> {
+    // Check self-capture before inserting the sub tree.  Replay computes the actual captures
+    // again when placing the stone.
     if (! new_move.isPass && this.checkSelfCaptureNoKill(new_move)) {
       await this.message?.message("You cannot make a move that removes a group's last liberty");
       return;
@@ -1793,53 +1810,13 @@ readyUnrenderedAdornments (move: Move): void {
     this.isDirty = true;
     renumberMoves(new_move, new_move.isEditNode ? this.moveCount : null);
     // If pasting this game's cut move, then set to null so that UI disables pasting.
-    if (this._cutMove === new_move) this._cutMove = null;
+    // Cross-game paste leaves the source game's cut buffer available for another paste.
+    if (sameGame) this._cutMove = null;
     await this.replayMove();
     this.onChange(); // replayMove doesn't signal change, but we know here we've changed things.
     this.onTreeLayoutChange();
   } // pasteMoveInsert()
 
-
-  /// pasteMoveOtherGame -- Command Entry Point
-  /// Pastes from another open game, choosing first in MRU with a cut move.  This is nearly the
-  /// same as pasteMove.
-  ///
-  public async pasteMoveOtherGame (other: Game): Promise<void> {
-    const cutmove = other._cutMove!; // Must be called on game with cut move.
-    if (! cutmove.isEditNode && cutmove.color !== this.nextColor) {
-      await this.message?.message("Cannot paste cut move that is same color as current move.");
-      return;
-    }
-    // Need to ensure first cut move doesn't conflict, else checking self capture throws in
-    // PasteMoveInsert.
-    if (! cutmove.isPass && this.board.hasStone(cutmove.row, cutmove.column)) {
-      await this.message?.message("Cannot paste cut move that is at same location as another stone.");
-      return;
-    }
-    const newMove = await this.prepareMoveOtherGamePaste(other);
-    if (newMove === null) return;
-    await this.pasteMoveInsert(newMove); // Updates model, signals UI, and sets this.
-  } // pasteMoveOtherGame()
-
-  /// prepareMoveOtherGamePaste makes sure we can paste the cut move and functionally copies the
-  /// moves hanging from the cut move so that there is no cross-game entanglement of objects.
-  ///
-  private async prepareMoveOtherGamePaste (other: Game): Promise<Move | null> {
-    const test = new Move(other._cutMove!.row, other._cutMove!.column, this.nextColor);
-    if (await this.pasteMoveNextConflict(test)) return null;
-    // "serialize" the cut subtree to a parser-output Move subtree to isolate state refs between the games.
-    // false = no flipped coordinates 
-    const head = genParserOutputMoves(other._cutMove!, this.board.size);
-    // head is pasted after a current move, so ready it for rendering as a next move
-    liftPropertiesToMove(head); // Must call this before readying.
-    if (! head.isEditNodeMaybeUnrendered()) head.number = this.moveCount + 1;
-    head.treeDepth = this.currentMove === null ? 1 : this.currentMove.treeDepth + 1;
-    renumberMoves(head, head.isEditNodeMaybeUnrendered() ? this.moveCount : null);
-    // readying a move for rendering no longer pre-computes captures, so no need to temporarily
-    // add the stone to the board.  pasteMoveInsert checks self-capture before inserting the move.
-    this.readyForRendering(head);
-    return head;
-  }
 
 } // Game class
 
@@ -2302,7 +2279,7 @@ function renumberMoves (move: Move, countOverride: number | null = null): void {
 ///
 
 /// genParserOutputMoves renders src as parser-style Moves as a functional snapshot of game state 
-/// for copying moves across games.
+/// for copying moves within or across games.
 ///
 function genParserOutputMoves (src: Move, size: number): Move {
   // This is the result
@@ -2331,6 +2308,7 @@ function genParserOutputMoves (src: Move, size: number): Move {
       br.previous = curRes;
       curRes.branches.push(br);
     }
+    // Reset navigation to the first branch, as with parser output.
     curRes.next = curRes.branches[0];
   }
   return head;

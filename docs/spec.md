@@ -428,14 +428,16 @@ Node writing rules:
   Setup properties still held by unrendered nodes are preserved as parsed.
 * include comments/adornments per runtime state
 
-Cross-game paste contract:
+Paste snapshot contract:
 
-* when generating parser-output moves for paste into another game, synthetic parser-style moves
+* when generating parser-output moves for either same-game or cross-game paste, synthetic parser-style moves
   must begin in the same **Parsed** lifecycle state as real parser output:
   * `rendered = false`
   * `isLifted = false`
   * `isPass = false` until a later `liftPropertiesToMove(...)` determines pass vs point move
   * `parsedProperties` contains the serialized node properties
+* preserve branch order, but reset each copied branching node's `next` to `branches[0]`,
+  independent of the source's selected continuation
 
 Root setup contract:
 
@@ -585,9 +587,17 @@ persistent original setup recipe.
 ### 8.2 Cut/paste subtree contract
 
 * cut removes current subtree after confirmation.  Keybinding: `Ctrl+X` or `Delete`. Remove the current node from the tree, unwind the model (restore captured stones), and set `_cutMove` = cut_move only if cut_move.next !== null (if delete the very last move, do not overwrite the previous cut subtree). UI invalidation and tree-layout ticks fire.
-* paste validates subtree root turn color, board occupancy, and sibling-location conflicts.  Keybinding: `Ctrl+V`. If `canPaste()` is false, show a message; otherwise, insert at the current position.  Renumber from the inserted node, `replayMove()` to update board state, and tick UI/layout. 
+* same-game paste: keybinding `Ctrl+V`; if `canPaste()` is false, show a message.
+* cross-game paste: keybinding `Ctrl+Shift+V`; choose the first other open game in MRU order
+  that has a cut subtree.
+* both paste operations validate subtree root turn color, board occupancy, and sibling-location
+  conflicts, generate a fresh parser-style Move subtree, and lift its head.  Check the copied
+  head for self-capture (normal point moves only) before insertion.  Renumber once from the
+  inserted node, then `replayMove()` to ready it for rendering and update board state; tick
+  UI/layout.  Captures and edit bookkeeping are computed in the destination board context.
+* successful same-game insertion consumes the cut buffer; cross-game paste leaves the source
+  buffer available for another paste.  Rejected paste does not consume the cut buffer.
 * moves after the subtree root move may conflict with pre-existing stones on the board, and we don't allow the user to advance past such a conflict
-* cross-game paste deep-copies via parser-output move generation to avoid shared object graphs.  Keybinding: `Ctrl+Shift+V`. Choose the first other open game in MRU order that has a cut subtree; the rest of the checks and insertion are identical.
 
 ---
 
