@@ -491,6 +491,8 @@ Neither replay nor unwind of an edit node changes `moveCount`, `nextColor` or pr
 
 * most commands, including navigation commands, exit edit mode first
 * navigating to an edit node does not auto-enter edit mode
+* the status area shows the current played-move count, with `**EDIT**` for an edit node
+  and `**PASS**` only for an actual pass
 * The constructor, Home, normal unwind to a position before the first played move, and interactive starting-board edits use the same starting-board turn convention: white setup stones imply Black to play; otherwise black setup or a handicap implies White; otherwise Black.  Empty setup arrays alone do not change the color.
 * End relies on replay to maintain move count and turn.  Tree paths use `treeDepth` rather than played-move number; a failed path leaves the model at the last successfully replayed node, whose comment the tree view displays.
 * New interactive edit nodes have depth one greater than their parent.  Pasted subtrees are renumbered from the destination game count, with zero for edit nodes and consecutive numbers for B/W nodes; depth counts every node.
@@ -583,6 +585,11 @@ persistent original setup recipe.
 * up/down arrow selects active next branch when branches exist, without replaying
 * ctrl+up/down arrow reorders branch list when at branch root node after confirmation
 * layout/highlight callbacks fire appropriately
+* a normal continuation matches a clicked move by both coordinates and color.  If it matches,
+  replay the existing move; otherwise create a branch.  Actual passes match by color, not
+  edit nodes that share their pass-like coordinates.  Edit nodes are distinct continuations.
+  Opposite-color moves at the same location can be sibling branches (subject to normal play
+  restrictions); they are not the same logical move.
 
 ### 8.2 Cut/paste subtree contract
 
@@ -590,8 +597,9 @@ persistent original setup recipe.
 * same-game paste: keybinding `Ctrl+V`; if `canPaste()` is false, show a message.
 * cross-game paste: keybinding `Ctrl+Shift+V`; choose the first other open game in MRU order
   that has a cut subtree.
-* both paste operations validate subtree root turn color, board occupancy, and sibling-location
-  conflicts, generate a fresh parser-style Move subtree, and lift its head.  Check the copied
+* both paste operations validate subtree root turn color, board occupancy, and duplicate logical
+  continuations (same matching rule as play in 8.1; edit nodes never match).  Generate a fresh
+  parser-style Move subtree, and lift its head.  Check the copied
   head for self-capture (normal point moves only) before insertion.  Renumber once from the
   inserted node, then `replayMove()` to ready it for rendering and update board state; tick
   UI/layout.  Captures and edit bookkeeping are computed in the destination board context.

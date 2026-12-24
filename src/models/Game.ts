@@ -182,8 +182,8 @@ export class Game {
   /// Game.currentMove). This handles branching if the current move already has next moves and
   /// displays a message if the row, col already has a move at that location. If this is the first
   /// move, this function sets Game.firstMove, and updates moveCount, nextColor, etc. This returns
-  /// the new move (or an existing move if the user clicked on a location where there is a move on
-  /// another branch following the current move). This returns null if there are any problems
+  /// the new move (or an existing move of the same color at the clicked location on another branch
+  /// following the current move, including an actual pass).  This returns null if there are any problems
   /// playing at this location or rendering a pre-existing found move here. This assumes it was
   /// called because the user clicked. Passing in Board's NoIndex for row and col creates a pass
   /// move.
@@ -223,7 +223,7 @@ export class Game {
       if (retMove === move) {
         this.isDirty = true;
       } else {
-        // Found existing move at location in branches: replay for capture effects, etc.
+        // Found the same logical move in branches: replay for capture effects, etc.
         // Don't need to check ReplayMove wrt board model, we know the board loc is empty.
         return await this.replayMove(); 
       }
@@ -270,8 +270,9 @@ export class Game {
   }
 
   /// makeBranchingMove sets up cur_move to have more than one next move, that is, branches.  
-  /// If the new move, move, is at the same location as a next move of cur_move, this function
-  /// dumps move in lieu of the existing next move. This also sets up any next and prev pointers
+  /// If the new move, move, has the same location and color as a normal next move of cur_move,
+  /// this function dumps move in lieu of the existing next move.  This includes actual passes,
+  /// but not edit nodes.  This also sets up any next and prev pointers
   /// as appropriate and updates the branches combo.  This returns the selected or new move.
   ///
   private makeBranchingMove (curMove: Move | null, move: Move): Move {
@@ -294,19 +295,18 @@ export class Game {
 
   /// makeBranchingMoveBranches takes the current move's or empty board's branches, the current
   /// next move, and a move representing where the user clicked.  If there are no branches yet,
-  /// then see if new_move is at the same location as next and toss new_move in this case, which
+  /// then see if newMove is logically the same move as next and toss newMove in this case, which
   /// also means there are still no branches yet.  This returns the selected or new move,
   /// and the branches (in case they are new).
   ///
   private makeBranchingMoveBranches (branches: Move[] | null, next: Move | null, newMove: Move):
       [Move, Move[] | null] {
     if (branches === null) {
-      // We only get here when user is clicking and clicks the location of the next move (only next move)
-      branches = next ? [next] : []; // Must pass non-null branches.
+      // Use a temporary branches list for matching against the single continuation.
+      branches = next !== null ? [next] : []; // Must pass non-null branches.
       const move = this.maybeUpdateBranches(branches, newMove);
       if (move === next) {
-        // MaybeUpdateBranches found the location represented by new_move already has a move, move,
-        // which is the same object as next because MaybeUpdateBranches found next in branches.
+        // maybeUpdateBranches found the same logical move, which is the next object in branches.
         // Since we just created branches, and only single next move, next, return null for branches.
         return [next, null];
       } else {
@@ -320,13 +320,13 @@ export class Game {
   }
 
   /// maybeUpdateBranches takes a branches list and a next move.  Branches must not be null.
-  /// It returns a pre-existing move if the second argument represents a move at a location for which there
-  /// already is a move; otherwise, this function returns the second argument as a new next
+  /// It returns a pre-existing move if the second argument represents the same logical move
+  /// (location and color); otherwise, this function returns the second argument as a new next
   /// move.  If this is a new next move, we add it to branches.  
   ///
   private maybeUpdateBranches (branches: Move[], move: Move): Move {
     debugAssert(branches !== null, "Branches can't be null.");
-    const idx = branches.findIndex(m => m.row === move.row && m.column === move.column);
+    const idx = branches.findIndex(m => sameLogicalMove(m, move));
     if (idx !== -1) {
       // Do not ready the move here since its stone is not yet on the board.
       // When we return to makeMove, we immediately call replayMove which handles readyForRendering
@@ -1749,23 +1749,19 @@ readyUnrenderedAdornments (move: Move): void {
 
   /// pasteMoveNextConflict takes a move representing a cut move and checks that it does not 
   /// conflict with a next move.  Some later moves in the pasted branch may be in conflict, but we 
-  /// catch those as we replay moves.  This check prevents branches where two branches are the same 
-  /// move but different sub trees.
+  /// catch those as we replay moves.  This check prevents pasting different sub trees starting
+  /// with the same logical normal move.  Edit nodes are never duplicates based on their coordinates.
   ///
   private async pasteMoveNextConflict (new_move: Move): Promise<boolean> {
     const curmove = this.currentMove;
     const branches = curmove !== null ? curmove.branches : this.branches;
     let error = false;
-    if (branches !== null) { // check if a branch has a move at the same place
-      const already_move = branches.findIndex(
-        (y) => new_move.row === y.row && new_move.column === y.column );
-      error = already_move !== -1;
-    } else if (curmove !== null) { // check if current move's next move is at the same place
-      error = (curmove.next !== null &&
-               curmove.next.row === new_move.row && curmove.next.column === new_move.column);
+    if (branches !== null) { // check if a branch starts with the same logical move
+      error = branches.some(m => sameLogicalMove(m, new_move));
+    } else if (curmove !== null) { // check if current move's next move is the same logical move
+      error = curmove.next !== null && sameLogicalMove(curmove.next, new_move);
     } else
-      error = (this.firstMove !== null && // check if first move is at the same place
-               this.firstMove.row === new_move.row && this.firstMove.column === new_move.column);
+      error = this.firstMove !== null && sameLogicalMove(this.firstMove, new_move);
     if (error) {
       await this.message?.message(
         "You pasted a move that conflicts with a next move of the current move.");
@@ -2203,8 +2199,17 @@ function mix32(x: number): number {
 }
 
 ///
-//// Cut / Paste Helpers
+//// Branching and Cut / Paste Helpers
 ///
+
+/// sameLogicalMove compares lifted or newly created moves when matching continuations for play
+/// or paste.  Actual passes share Board.NoIndex coordinates, but must have the same color.
+/// Edit nodes also use pass-like coordinates; they are distinct continuations and do not match.
+///
+function sameLogicalMove (a: Move, b: Move): boolean {
+  return ! a.isEditNode && ! b.isEditNode && a.color === b.color &&
+         a.row === b.row && a.column === b.column;
+}
 
 /// pasteNextMove takes a Move that is the current move to which pasteNextMove adds cutMove as the 
 /// next move.  This sets up next pointers and the branches list appropriately for the move.

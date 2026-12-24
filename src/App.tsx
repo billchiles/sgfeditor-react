@@ -97,19 +97,23 @@ function AppContent({
               if (!g) return "SGF Editor --"; // First render this is undefined.
               const filebase = g.filebase;
               return `SGF Editor -- ${g.isDirty ? "[*] " : ""}${filebase !== null ? filebase : ""}`;
-            }, // gpt5 said to narrow the dependencies from citing all refs used due to version tick
-            [appGlobals?.version]);
+            }, 
+            [appGlobals?.version]); // narrow memo dependencies from all refs used to version tick
   const statusBottom = 
     useMemo(() => {
             // First render g is undefined.
             if (!g) return "Move 0   Black capturs: 0   White captures: 0";
             const curMove = g!.currentMove;
-            const num = (curMove === null) ? 0 : curMove?.number;
-            const passStr = (curMove !== null && curMove.isPass) ? "**PASS**" : "";
-            return `Move ${num} ${passStr}  Black captures: ${g.blackPrisoners}   ` +
+            // Edit nodes use pass-like coordinates and number zero, but do not consume a turn.
+            let moveStr = "";
+            if (curMove !== null) {
+              if (curMove.isEditNode) moveStr = "**EDIT**";
+              else if (curMove.isPass) moveStr = "**PASS**";
+            }
+            return `Move ${g.moveCount} ${moveStr}  Black captures: ${g.blackPrisoners}   ` +
                    `White captures: ${g.whitePrisoners}`;
-            }, // gpt5 said to narrow the dependencies from citing all refs used due to version tick
-            [appGlobals?.version]
+            }, 
+            [appGlobals?.version] // narrow memo dependencies from all refs used to version tick
   );
   //
   // Rendering ...
