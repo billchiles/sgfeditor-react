@@ -399,8 +399,7 @@ export class Game {
 
   /// CollectStones gathers all the stones at (row, col) of the given color and adds them
   /// to the dead_stones list. This does not update the board model by removing the stones.
-  /// checkForKill uses this to collect stones. ReadyForRendering calls checkForKill to
-  /// prepare moves for rendering, but it shouldn't remove stones from the board.
+  /// checkForKill uses this to collect stones, but neither function removes stones from the board.
   ///
   private collectStones(row: number, col: number, color: StoneColor, deadStones: Move[],
                         visited: boolean[][]): void {
@@ -596,7 +595,7 @@ gotoStart (): void {
     if (move.isEditNode) {
       if (! move.rendered) {
         // Parsed setup directives establish a board position, without calculating captures.
-        // readyForRendering() therefore skips checkForKill() for edit nodes.
+        // readyForRendering() initializes the effective setup lists against the parent board.
         this.readyForRendering(move);
       } else {
         // An earlier edit (or paste) may have changed the parent board since we last rendered.
@@ -636,14 +635,21 @@ gotoStart (): void {
     // Only advance the turn and count once the move can be replayed.
     this.nextColor = oppositeColor(move.color);
     this.moveCount += 1;
-    // Apply captures unless we did not actually place the move stone due to an edit-node conflict.
-    if (! conflictWithEditStone) {
+    // Recompute captures every time we replay a stone because initial board editing or an earlier
+    // edit node update can change the captures.  Unwind needs references to the actual stones
+    // removed in this replay, not references from a previous board position.
+    if (! move.isPass && ! conflictWithEditStone) {
+      this.checkForKill(move);
       for (const m of move.deadStones) this.board.removeStone(m);
       this.updatePrisoners(move.color, move.deadStones.length);
+    } else {
+      // Passes and moves that were not placed have no captures, including for a subsequent ko check.
+      move.deadStones = [];
     }
     return move;
   } //replayMoveUpdateModel()
 
+  
   makeWhiteEditStone (stone: Move, parent: Move | null): Move {
     stone.isEditNodeStone = true;
     stone.editParent = parent;
@@ -715,12 +721,13 @@ gotoStart (): void {
   /// Moves from parsed nodes need to be lifted from parsed properties when their previous move is 
   /// actually displayed (being readied) on the board so that there is a next Move object in the 
   /// game tree with its object properties filled in for consistency with the rest of model. 
-  /// Getting ready to be displayed includes calculating captured lists or initializing edit stone
-  /// lists, converting adornments, and lifting properties for the next move or its branches.
-  /// This function makes the move completely ready for display.
+  /// Getting ready to be displayed includes initializing edit stone lists, converting adornments,
+  /// and lifting properties for the next move or its branches.  Normal move captures are computed
+  /// when the stone is played or replayed, independently of this one-time move readying.
   ///
-  /// Callers must ensure calling liftPropertiesToMove on move before calling readyForRendering, and
-  /// callers must place the stone for a point move (unless replaying over an edit-node stone).
+  /// Callers must ensure calling liftPropertiesToMove on move before calling readyForRendering.
+  /// For edit nodes the board must be at the parent position; no stone placement is required
+  /// for normal moves.
   ///
   private readyForRendering (move: Move): void {
     debugAssert(move.isLifted && ! move.rendered,
@@ -728,8 +735,6 @@ gotoStart (): void {
     if (move.isEditNode) { // isEditNode has been lifted from properties though move is unrendered
       // Initialize effective edit node stone lists from parsed properties without changing the board.
       this.readyUnrenderedEditNode(move);
-    } else if (! move.isPass) {
-      this.checkForKill(move); // collects any move.deadStones
     }
     // Now lift parsed properties of any branches/next nodes.
     if (move.branches !== null) {
@@ -1830,17 +1835,9 @@ readyUnrenderedAdornments (move: Move): void {
     if (! head.isEditNodeMaybeUnrendered()) head.number = this.moveCount + 1;
     head.treeDepth = this.currentMove === null ? 1 : this.currentMove.treeDepth + 1;
     renumberMoves(head, head.isEditNodeMaybeUnrendered() ? this.moveCount : null);
-    if (! head.isEditNodeMaybeUnrendered() && ! head.isPass) {
-      this.board.addStone(head); // Must add before calling readyForRendering which calls checkForKill
-    }
-    try {
-      this.readyForRendering(head);
-    } finally {
-      // Always remove the temporary placement, even if rendering preparation throws.
-      if (! head.isEditNodeMaybeUnrendered() && ! head.isPass) {
-        this.board.removeStone(head); // Gets added by pasteMoveOtherGame via pasteMoveInsert
-      }
-    }
+    // readying a move for rendering no longer pre-computes captures, so no need to temporarily
+    // add the stone to the board.  pasteMoveInsert checks self-capture before inserting the move.
+    this.readyForRendering(head);
     return head;
   }
 
@@ -2140,7 +2137,7 @@ export function createGame (size : number, handicap : number, komi : string,
 
 /// liftPropertiesToMove initializes a parsed move's properties, coordinates, color, and comment.  A
 /// node without B or W is an edit node, including empty and annotation-only nodes.  Later
-/// readyForRendering fills in other Move properties (AB, AW, AE, captured stones, etc).  Call
+/// readyForRendering fills in other Move properties (AB, AW, AE, adornments, etc).  Call
 /// this only once per parsed or parser-style Move, before readyForRendering.
 ///
 export function liftPropertiesToMove (move: Move): void {

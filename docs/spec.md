@@ -368,12 +368,13 @@ After `liftPropertiesToMove(...)` has run:
 Preconditions:
 
 * caller already ran `liftPropertiesToMove` on target move
-* board state reflects prior moves on current branch
-* for a point move, place its stone before calling `readyForRendering` so that `checkForKill` returns accurate results (except when replaying over an edit-node stone)
+* for an edit node, board state reflects the parent position on the current branch;
+  no stone placement is required for normal-move readiness
 
 Responsibilities:
 
-* normal node: compute `deadStones` if applicable via `checkForKill`
+* normal node: no capture computation during readiness; compute `deadStones` on actual
+  stone placement during play or replay
 * edit node: interpret AB/AW/AE as requested final point contents and initialize the effective
   edit lists (`addedBlackStones`, `addedWhiteStones`, `editDeletedStones`) against the parent
   board; consume the setup properties without changing the board.  A null property bag
@@ -391,7 +392,8 @@ Responsibilities:
 
 Rendered-state hygiene:
 
-* after `readyForRendering(...)`, all modeled runtime state must be available from the live `Move`
+* after `readyForRendering(...)`, all modeled SGF properties must be available from the live
+  `Move`; normal captures depend on the actual board context at each placement
 * `parsedProperties` must not be consulted for modeled SGF semantics
 * `parsedProperties` may still retain only unknown/pass-through properties
 * if no such properties remain, `parsedProperties` may be `null`
@@ -446,8 +448,12 @@ Root setup contract:
 
 ### 6.1 Replay normal move
 
-* place move stone (unless pass)
-* handle capture lists and prisoner updates
+* place move stone (unless pass or replay over an edit stone under the existing occupancy policy)
+* on each actual placement, recompute `deadStones` with `checkForKill` before removing those
+  stones and updating prisoners.  Earlier root/ancestor edits or paste may change the actual
+  captures even for a rendered move.  The list must refer to the actual removed Moves so unwind
+  restores them, and the prisoner change must match this replay.  Passes and moves skipped over an
+  edit stone have empty `deadStones` and do not update prisoners.
 * after successful replay, increment `moveCount` and set `nextColor` opposite the recorded B/W color, including passes and replay over an edit stone
 * a rejected replay leaves the board, prisoner counts, turn, move count and current pointer at the previous position
 * first-time parsed nodes get readied (`rendered` = true transition)
