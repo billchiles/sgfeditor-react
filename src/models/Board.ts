@@ -284,22 +284,17 @@ const sgfCoordLetters: string[] = ["\0",
                                    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j",
                                    "k", "l", "m", "n", "o", "p", "q", "r", "s"];
 
-/// get_parsed_coordinates returns letter-based coordinates from _letters for
-/// writing .sgf files.  If flipped, then return the diagonal mirror image
-/// coordinates for writing files in the opponent's view of the board.
+/// get_parsed_coordinates returns letter-based coordinates from sgfCoordLetters for
+/// writing .sgf files.  For flipped files, we transform these coordinates after generating the
+/// print representation.
 ///
 /// SGF format is col,row (count from left edge, count from top).
 ///
-export function getParsedCoordinates(moveOrAdornment: { row: number; column: number; isPass?: boolean },
-                                     flipped: boolean, size: number): string {
+export function getParsedCoordinates(moveOrAdornment: { row: number; column: number; isPass?: boolean }): string {
   const row = moveOrAdornment.row;
   const col = moveOrAdornment.column;
   if (moveOrAdornment.isPass !== undefined && moveOrAdornment.isPass) return "";
-  if (flipped) {
-    return sgfCoordLetters[size + 1 - col] + sgfCoordLetters[size + 1 - row];
-  } else {
-    return sgfCoordLetters[col] + sgfCoordLetters[row];
-  }
+  return sgfCoordLetters[col] + sgfCoordLetters[row];
 }
 
 /// FlipParsedCoordinates is only called from Game.ts flipCoordinates, which is only used for
@@ -307,8 +302,11 @@ export function getParsedCoordinates(moveOrAdornment: { row: number; column: num
 /// programs use "tt" due to older format conventions.
 ///
 export function flipParsedCoordinates(coords: string, size: number): string {
+  // Preserve empty pass coordinates and unhandled raw coordinate forms as-is.
+  if (coords.length !== 2) return coords;
   const [r, c] = parsedToModelCoordinates(coords);
-  if (r === Board.NoIndex) return ""; // pass move
+  // Do not manufacture undefined or NaN coordinates from an unrecognized point in parsed data.
+  if (r < 1 || r > size || c < 1 || c > size) return coords;
   return sgfCoordLetters[size + 1 - c] + sgfCoordLetters[size + 1 - r];
 }
 

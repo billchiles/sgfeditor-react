@@ -1107,42 +1107,45 @@ readyUnrenderedAdornments (move: Move): void {
   /// file based on sf's name and deletes it if found since user explicitly saved.
   ///
   buildSGFString (): string {
-    const pg = this.genPrintGameFromGame(false);
+    const pg = this.genPrintGameFromGame();
     return pg.toString();
   }
 
   /// buildSGFStringFlipped represents all the game moves as a diagonal mirror image.
   /// You can share a game you recorded with your opponents, and they can see
-  /// it from their points of view.  (Properties to modify: AB, AW, B, W, LB,
-  /// SQ, TR, MA.)  This does NOT update the view or the game to track the
+  /// it from their points of view.  (Properties to modify: AB, AW, AE, B, W, LB,
+  /// SQ, TR, MA.)  Flip the ordinary print representation as a second pass.
+  /// This does NOT update the view or the game to track the
   /// flipped file.  This does NOT set this.isDirty to false since the tracked
   /// file may be out of date with the state of the game.
   ///
   buildSGFStringFlipped (): string {
-    const pg = this.genPrintGameFromGame(true);
+    const pg = this.genPrintGameFromGame();
+    flipPrintNodes(pg.printNodes, this.size);
     return pg.toString();
   }
 
   /// genPrintGameFromGame generates a new ParsedGame with a list of PrintNodes, which are minimal
-  /// representations of the game -- properties, next ptr, branches.  If flipped is true, then move
-  /// and adornment indexes are diagonally mirrored; see buildSGFStringFlipped.
+  /// representations of the game -- properties, next ptr, branches.  They own their property bags
+  /// and arrays (including copied parsed properties), so buildSGFStringFlipped can transform the
+  /// print representation without changing any live game state.
   /// NOTE NOTE NOTE -- this may be called from auto save timer, so any await or UI moment could
   /// re-enter here; nodes not re-rendered still have accurate parsed node properties hanging from
   /// them that were read from the file.
   ///
-  private genPrintGameFromGame (flipped: boolean): ParsedGame {
+  private genPrintGameFromGame (): ParsedGame {
     const pgame = new ParsedGame();
-    const root = this.genPrintGameRootNode(flipped);
+    const root = this.genPrintGameRootNode();
     pgame.printNodes = root;
     // Handle bracnches
     if (this.branches === null) {
       if (this.firstMove !== null) {
-        root.next = genPrintNodes(this.firstMove, flipped, this.size);
+        root.next = genPrintNodes(this.firstMove);
       }
     } else {
       const branches: PrintNode[] = [];
       for (const m of this.branches) {
-        const nodes = genPrintNodes(m, flipped, this.size);
+        const nodes = genPrintNodes(m);
         branches.push(nodes);
       }
       root.branches = branches;
@@ -1151,7 +1154,7 @@ readyUnrenderedAdornments (move: Move): void {
     return pgame;
   } // genPrintGameFromGame()
 
-  private genPrintGameRootNode (flipped: boolean): PrintNode {
+  private genPrintGameRootNode (): PrintNode {
     let props: Record<string, string[]>;
     // Reuse existing root properties to preserve unknown tags from parsed files
     if (this.miscGameInfo !== null)
@@ -1174,12 +1177,12 @@ readyUnrenderedAdornments (move: Move): void {
     // Komi
     props["KM"] = [this.komi];
     // Handicap, AB, AW
-    this.genPrintGameInitialStones(props, flipped);
+    this.genPrintGameInitialStones(props);
     // Player names
     props["PB"] = [this.playerBlack !== "" ? this.playerBlack : "Black"];
     props["PW"] = [this.playerWhite !== "" ? this.playerWhite : "White"];
     // Root adornments (TR/SQ/LB) for the starting board.
-    genAdornmentProps(this.startAdornments, props, flipped, this.size);
+    genAdornmentProps(this.startAdornments, props);
     // Collected all properties, so finish up ...
     return res;
   }
@@ -1188,7 +1191,7 @@ readyUnrenderedAdornments (move: Move): void {
   /// parsed properties and just use internal live movel.  AE is not a thing on the root because
   /// there are no prior stones to remove; if stones are removed, then remove them from AB/AW.
   ///
-  private genPrintGameInitialStones (props: Record<string, string[]>, flipped: boolean): void {
+  private genPrintGameInitialStones (props: Record<string, string[]>): void {
     // HA
     if (this.handicap !== 0) {
       props["HA"] = [String(this.handicap)];
@@ -1197,13 +1200,13 @@ readyUnrenderedAdornments (move: Move): void {
     }
     // AB 
     if (this.handicapMoves !== null && this.handicapMoves.length > 0) {
-      props["AB"] = this.handicapMoves.map((m) => getParsedCoordinates(m, flipped, this.size));
+      props["AB"] = this.handicapMoves.map((m) => getParsedCoordinates(m));
     } else {
       delete props["AB"];
     }
     // AW 
     if (this.allWhiteMoves !== null && this.allWhiteMoves.length > 0) {
-      props["AW"] = this.allWhiteMoves.map((m) => getParsedCoordinates(m, flipped, this.size));
+      props["AW"] = this.allWhiteMoves.map((m) => getParsedCoordinates(m));
     } else {
       delete props["AW"];
     }    
@@ -1742,7 +1745,7 @@ readyUnrenderedAdornments (move: Move): void {
     // "Serialize" the cut sub tree to parser-output Moves, even within the same game, so we do not
     // reuse its Move objects or board-context-dependent capture stones and edit node bookkeeping
     // lists.
-    const head = genParserOutputMoves(cutmove, this.board.size);
+    const head = genParserOutputMoves(cutmove);
     liftPropertiesToMove(head); // Need the head's Move properties for insertion.
     await this.pasteMoveInsert(head, sourceGame === this);
   }
@@ -1862,14 +1865,14 @@ export function copyProperties(src: Record<string, string[]>): Record<string, st
 /// genPrintNodes iterates down Move lists and recurses on moves with branches to generate a
 /// snapshot of state as PrintNodes, used for error messages and printing.
 ///
-function genPrintNodes (move: Move, flipped: boolean, size: number): PrintNode {
-  let curnode = genPrintNode(move, flipped, size);
+function genPrintNodes (move: Move): PrintNode {
+  let curnode = genPrintNode(move);
   const res = curnode;
   let mmove : Move | null = move;
   if (mmove.branches === null) {
     mmove = mmove.next;
     while (mmove !== null) {
-      curnode.next = genPrintNode(mmove, flipped, size);
+      curnode.next = genPrintNode(mmove);
       if (mmove.branches === null) {
           curnode = curnode.next;
           mmove = mmove.next;
@@ -1884,7 +1887,7 @@ function genPrintNodes (move: Move, flipped: boolean, size: number): PrintNode {
 if (mmove !== null) {
   curnode.branches = [];
   for (const m of mmove.branches!) {
-      const bn = genPrintNodes(m, flipped, size);
+      const bn = genPrintNodes(m);
       curnode.branches.push(bn);
   }
   curnode.next = curnode.branches[0];
@@ -1892,7 +1895,7 @@ if (mmove !== null) {
   return res;
 } // genPrintNodes()
 
-function genPrintNode (move: Move, flipped: boolean, size: number): PrintNode {
+function genPrintNode (move: Move): PrintNode {
   // Grab parsedProperties to preserve any properties we ignored from opening the file.
   const props: Record<string, string[]> = move.parsedProperties !== null
                                             ? copyProperties(move.parsedProperties!) 
@@ -1900,14 +1903,14 @@ function genPrintNode (move: Move, flipped: boolean, size: number): PrintNode {
   if (move.isLifted) { // B/W/pass/comments/isEditNode in Move
     if (move.isEditNode) {
       if (move.rendered) {
-        genPrintNodeEditStones(move, props, flipped, size);
+        genPrintNodeEditStones(move, props);
       }
       // Unrendered setup properties remain in props.  An empty bag still prints an edit node.
       delete props["B"]; // really shouldn't be in props, but just in case
       delete props["W"]; // ditto
     } else {
       const key = move.color === StoneColors.Black ? "B" : "W";
-      props[key] = [getParsedCoordinates(move, flipped, size)];
+      props[key] = [getParsedCoordinates(move)];
       delete props[key === "B" ? "W" : "B"];
       delete props["AB"]; // really shouldn't be in props, but just in case
       delete props["AW"]; // ditto
@@ -1916,29 +1919,45 @@ function genPrintNode (move: Move, flipped: boolean, size: number): PrintNode {
     if (move.comments !== "") props["C"] = [move.comments];
     else delete props["C"]; // could have parsed C that user deleted, so delete
     if (move.rendered) {
-      genAdornmentProps(move.adornments, props, flipped, size);
+      genAdornmentProps(move.adornments, props);
     }
   } // if isLifted?
   return new PrintNode(props);
 } // genPrintNode()
 
 
+/// flipPrintNodes flips coordinate properties in a fresh print representation.  This applies
+/// equally to properties generated from Moves and those still copied from parsedProperties.
+/// MA is passed through from an SGF file, and we know how to flip its coordinates even though
+/// we do not render X marks.  Leave other properties (including comments) unchanged.
+///
+function flipPrintNodes (node: PrintNode | null, size: number): void {
+  const pointProperties = ["B", "W", "AB", "AW", "AE", "TR", "SQ", "MA"];
+  while (node !== null) {
+    const props = node.properties;
+    for (const key of pointProperties) {
+      if (key in props) props[key] = flipCoordinates(props[key], size);
+    }
+    if ("LB" in props) props["LB"] = flipCoordinates(props["LB"], size, true);
+    // At a branch point, next aliases branches[0].  Recurse on all branches so each
+    // print node is visited (and flipped) exactly once.
+    if (node.branches !== null) {
+      for (const branch of node.branches) flipPrintNodes(branch, size);
+      return;
+    }
+    node = node.next;
+  }
+}
+
 /// flipCoordinates takes a list of parsed coordinate strings and returns the
-/// same kind of list (<letter><letter> or <letter><letter>:<letter>) with the coorindates 
-/// diagonally flipped (see writeFlippedGame).  This takes the game board size for computing the 
-/// diagonally flipped index.
+/// same kind of list (<letter><letter> or <letter><letter>:<label>) with the coordinates
+/// diagonally flipped (see buildSGFStringFlipped).  This takes the game board size for computing
+/// the diagonally flipped index.
 ///
 export function flipCoordinates (coords: string[], size: number, labels: boolean = false): string[] {
   if (labels) {
-    // coords elts are "<col><row>:<letter>"
-    const coordPart = coords.map((c) => c.substring(0, c.length - 2));
-    const flipped = flipCoordinates(coordPart, size);
-    const label = coords.map((c) => c.substring(2, 4));
-    const res: string[] = [];
-    for (let i = 0; i < flipped.length; i++) {
-      res.push(flipped[i] + label[i]);
-    }
-    return res;
+    // Preserve all of the label text in the print representation, not just the first character.
+    return coords.map((c) => flipParsedCoordinates(c.substring(0, 2), size) + c.substring(2));
   } else {
     return coords.map((c) => flipParsedCoordinates(c, size));
   }
@@ -2286,16 +2305,16 @@ function renumberMoves (move: Move, countOverride: number | null = null): void {
 /// genParserOutputMoves renders src as parser-style Moves as a functional snapshot of game state 
 /// for copying moves within or across games.
 ///
-function genParserOutputMoves (src: Move, size: number): Move {
+function genParserOutputMoves (src: Move): Move {
   // This is the result
-  const head = genParserOutputMove(src, size);
+  const head = genParserOutputMove(src);
   // Walk linear chain until we hit the end or branches
   let curSrc: Move | null = src;
   let curRes: Move = head;
   if (curSrc.branches === null) {
     curSrc = curSrc.next;
     while (curSrc !== null) {
-      const pomove = genParserOutputMove(curSrc, size);
+      const pomove = genParserOutputMove(curSrc);
       curRes.next = pomove; 
       pomove.previous = curRes;
       curRes = pomove;
@@ -2309,7 +2328,7 @@ function genParserOutputMoves (src: Move, size: number): Move {
   if (curSrc !== null) {
     curRes.branches = [];
     for (const b of curSrc.branches!) {
-      const br = genParserOutputMoves(b, size);
+      const br = genParserOutputMoves(b);
       br.previous = curRes;
       curRes.branches.push(br);
     }
@@ -2319,10 +2338,10 @@ function genParserOutputMoves (src: Move, size: number): Move {
   return head;
 } // genParserOutputMoves()
 
-/// genParserOutputMove renders one move as a parser-output style move.  We need size for computing
-/// coordinates.  If move is rendered, prefer state from move; otherwise, use the parsed info as-is.
+/// genParserOutputMove renders one move as a parser-output style move.  If move is rendered,
+/// prefer state from move; otherwise, use the parsed info as-is.
 ///
-function genParserOutputMove (move: Move, size: number): Move {
+function genParserOutputMove (move: Move): Move {
   // Start from any existing parsed props (preserve unknown tags), else empty.
   const props: Record<string, string[]> = move.parsedProperties !== null 
                                           ? copyProperties(move.parsedProperties) : {};
@@ -2335,14 +2354,14 @@ function genParserOutputMove (move: Move, size: number): Move {
   if (move.isLifted) { // B/W/pass/comments/isEditNode in Move
     if (move.isEditNode) {
       if (move.rendered) {
-        genPrintNodeEditStones(move, props, false, size); // false is no flipped output
+        genPrintNodeEditStones(move, props);
       }
       // if not rendered, then AB/AW/AE in props and user couldn't have edited them
       delete props["B"]; // really shouldn't be in props, but just in case
       delete props["W"]; // ditto
     } else {
       const key = move.color === StoneColors.Black ? "B" : "W";
-      props[key] = [getParsedCoordinates(move, false, size)];
+      props[key] = [getParsedCoordinates(move)];
       delete props[key === "B" ? "W" : "B"];
       delete props["AB"]; // really shouldn't be in props, but just in case
       delete props["AW"]; // ditto
@@ -2352,7 +2371,7 @@ function genParserOutputMove (move: Move, size: number): Move {
     if (move.comments !== "") props["C"] = [move.comments];
     if (move.rendered) {
       // if not rendered, then any adornments are in props and user couldn't have edited them
-      genAdornmentProps(move.adornments, props, false, size);
+      genAdornmentProps(move.adornments, props);
     }
   } // if isLIfted
   return res;
@@ -2361,12 +2380,12 @@ function genParserOutputMove (move: Move, size: number): Move {
 /// genAdornmentProps updates props from adornments, clearing any previous state.  Building print
 /// nodes and parser-like Moves.
 ///
-function genAdornmentProps (adornments: Adornment[], props: Record<string, string[]>, flipped: boolean, size: number) : Record<string, string[]> {
+function genAdornmentProps (adornments: Adornment[], props: Record<string, string[]>) : Record<string, string[]> {
   delete props["TR"];
   delete props["SQ"];
   delete props["LB"];
   for (const a of adornments) {
-    const coords = getParsedCoordinates(a, flipped, size);
+    const coords = getParsedCoordinates(a);
     if (a.kind === AdornmentKinds.Triangle) {
       if ("TR" in props) props["TR"].push(coords);
       else props["TR"] = [coords];
@@ -2385,25 +2404,25 @@ function genAdornmentProps (adornments: Adornment[], props: Record<string, strin
 /// genPrintNodeEditStones updates props to be like parser output Moves for genPrintNodes and 
 /// genParserOutputMoves.
 ///
-function genPrintNodeEditStones (move: Move, props: Record<string, string[]>, flipped: boolean,
-                                 size: number) {
+function genPrintNodeEditStones (move: Move, props: Record<string, string[]>) {
   delete props["B"]; // Shouldn't need these deletes, but just in case
   delete props["W"];
   if (move.addedBlackStones.length > 0) {
-    props["AB"] = move.addedBlackStones.map((m) => getParsedCoordinates(m, flipped, size));
+    props["AB"] = move.addedBlackStones.map((m) => getParsedCoordinates(m));
   } else {
     delete props["AB"]; // could have parsed AB, so delete if no move.addedBlackStones
   }
   if (move.addedWhiteStones.length > 0) {
-    props["AW"] = move.addedWhiteStones.map((m) => getParsedCoordinates(m, flipped, size));
+    props["AW"] = move.addedWhiteStones.map((m) => getParsedCoordinates(m));
   } else {
     delete props["AW"];
   }
   // AB/AW overwrite the point in SGF; AE is only for points that end up empty.  Keep the
   // displaced original Move in editDeletedStones for unwind, but do not print AE for that point.
-  // Compare the generated coordinates (including flipping) since SGF setup points must be unique.
+  // Compare the generated coordinates since SGF setup points must be unique.  Flipping, if any,
+  // happens afterward on the completed print representation.
   const additions = new Set([...(props["AB"] ?? []), ...(props["AW"] ?? [])]);
-  const deletions = move.editDeletedStones.map((m) => getParsedCoordinates(m, flipped, size))
+  const deletions = move.editDeletedStones.map((m) => getParsedCoordinates(m))
                         .filter((coord) => ! additions.has(coord));
   if (deletions.length > 0) {
     props["AE"] = deletions;

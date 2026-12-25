@@ -428,6 +428,12 @@ Node writing rules:
   Setup properties still held by unrendered nodes are preserved as parsed.
 * include comments/adornments per runtime state
 
+Save Flipped builds the same independent print representation as ordinary Save, then flips
+its B/W, AB/AW/AE, TR/SQ, LB and pass-through MA coordinates exactly once per print node.
+This includes properties still held by unlifted or unrendered nodes.  Passes, label text,
+comments, other properties and unhandled raw coordinate forms are preserved.  The live game
+is not readied, replayed or modified by flipping.
+
 Paste snapshot contract:
 
 * when generating parser-output moves for either same-game or cross-game paste, synthetic parser-style moves
