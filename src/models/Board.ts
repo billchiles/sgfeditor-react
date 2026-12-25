@@ -37,6 +37,8 @@ export class Board {
   }
 
   removeStone (move: Move) {
+    debugAssert(this.moveAt(move.row, move.column) === move,
+                `Caller must remove the actual board stone: ${move.row},${move.column}.`);
     this.moves[move.row -1][move.column -1] = null;
   }
 
@@ -154,6 +156,9 @@ export class Move { //implements IMoveNext {
   branches: Move[] | null; // Branches is null when there is zero or one next move.
   adornments: Adornment[];
   comments: string;
+  // Suppress repeated warnings for this move (board placement conflicts, and
+  // potentially unsupported nodes) for this opening of the game.
+  dontRepeatMoveWarning: boolean = false;
   // if rendered true then isLifted is true.  A rendered move has capture or edit stone lists
   // initialized, its adornments converted from any parsed properties, and its immediate successor
   // nodes lifted.  This does not mean the move is currently on the board.

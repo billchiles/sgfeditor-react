@@ -377,11 +377,9 @@ function MoveNavCommandButtons() {
     if (! game.replayMove || !bumpVersion) return; 
     if (! game.canReplayMove()) return;
     if (game.editMode) game.exitEditMode();
-    const m = await game.replayMove();
-    if (m !== null) {
-      bumpVersion(); // call this because captured stones changes board.
-      app.bumpTreeHighlightVersion();
-    }
+    await game.replayMove();
+    bumpVersion(); // call this because captured stones changes board.
+    app.bumpTreeHighlightVersion();
   }, [game, bumpVersion]);
   const onEnd = useCallback(async () => {
     if (! game.gotoLastMove || !bumpVersion) return;

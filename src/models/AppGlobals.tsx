@@ -689,11 +689,15 @@ async function handleKeyPressed (deps: CmdDependencies, e: KeyboardEvent) {
   // Collect some modifiers and letter we repeatedly look at
   const lower = e.key.toLowerCase();
   // ctrl is king on pc, capslock === ctrl, on mac cmd is key, capslock === cmd, so ...
-  const control = e.getModifierState("Control") || e.ctrlKey ||
-                  (window.electron?.platform === "darwin" &&
-                   (e.getModifierState("Meta") || e.metaKey));
+  // const control = e.getModifierState("Control") || e.ctrlKey ||
+  //                 (window.electron?.platform === "darwin" &&
+  //                  (e.getModifierState("Meta") || e.metaKey)); // command key on mac
+  const mac = window.electron?.platform === "darwin" ||
+              navigator.platform.startsWith("Mac");
+  const maccmd = mac && (e.getModifierState("Meta") || e.metaKey);
+  const control = e.getModifierState("Control") || e.ctrlKey || maccmd;
   const shift = e.getModifierState("Shift") || e.shiftKey;
-  const alt = e.getModifierState("Alt") || e.altKey;
+  const alt = e.getModifierState("Alt") || e.altKey; // opt key on mac
   // browser steals common keybindings, no way to hook them, so we test for alternate bindings
   const browser = deps.commonKeyBindingsHijacked;
   // Handle keys that don't depend on any other UI having focus ...
@@ -858,15 +862,13 @@ async function handleKeyPressed (deps: CmdDependencies, e: KeyboardEvent) {
       return;
     }
   }
-  if (lower === "arrowright" && curgame.canReplayMove()) {
+  if (lower === "arrowright" && ! maccmd && curgame.canReplayMove()) {
     deps.setLastCommand( {type: CommandTypes.NoMatter }); // Doesn't change  if repeatedly invoked
     e.preventDefault();
     curgame.exitEditMode();
-    const m = await curgame.replayMove();
-    if (m !== null) {
-      deps.bumpVersion();
-      deps.bumpTreeHighlightVersion();
-    }
+    await curgame.replayMove();
+    deps.bumpVersion();
+    deps.bumpTreeHighlightVersion();
     return;
   }
   if (lower === "arrowup" && ! control) {
@@ -904,7 +906,7 @@ async function handleKeyPressed (deps: CmdDependencies, e: KeyboardEvent) {
     curgame.gotoStart(); // signals onchange
     return;
   }
-  if (lower === "end" && curgame.canReplayMove()) {
+  if ((lower === "end" || (maccmd && lower === "arrowright")) && curgame.canReplayMove()) {
     deps.setLastCommand( {type: CommandTypes.NoMatter }); // Doesn't change  if repeatedly invoked
     e.preventDefault();
     curgame.exitEditMode();
@@ -912,7 +914,7 @@ async function handleKeyPressed (deps: CmdDependencies, e: KeyboardEvent) {
     return;
   }
   // CUT MOVE
-  if ((control && e.code === "KeyX") || (e.code === "Delete")) {
+  if ((control && e.code === "KeyX") || (e.code === "Delete") || e.code === "Backspace") {
     deps.setLastCommand({ type: CommandTypes.NoMatter });
     e.preventDefault();
     e.stopPropagation();

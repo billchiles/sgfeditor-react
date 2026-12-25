@@ -460,10 +460,9 @@ export class Game {
       for (const m of current.editDeletedStones) this.board.addStone(m);
       // Edit nodes do not affect moveCount or nextColor.
     } else {
-      // A normal move can be "replayed" onto a point occupied by an edit-node stone. In that
-      // case we intentionally leave the edit stone on the board (conflictWithEditStone path in
-      // replayMoveUpdateModel), so unwinding this move must not remove that board stone or restore
-      // captures/prisoners that were never applied.
+      // A normal move can be "replayed" onto a point occupied by an earlier move or edit node
+      // stone.  We leave that stone on the board, so unwinding this move must not remove the
+      // other Move object or restore captures/prisoners that were never applied.
       const moveStoneWasPlaced = current.isPass ? false : 
                                    (this.board.moveAt(current.row, current.column) === current);
       if (moveStoneWasPlaced) {
@@ -529,22 +528,22 @@ gotoStart (): void {
   /// marking the next move as the current move with a UI adornment, this handles replaying game
   /// moves.  The next move is always move.next, which points to the selected branch if there is
   /// more than one next move.  If the game hasn't started, or there's no next move, this signals an
-  /// error.  Returns the replayed move, or null if replay failed due to a conflicting stone.
+  /// error.  Returns the replayed move, even if a pre-existing stone prevented its placement.
   ///
-  async replayMove (): Promise<Move | null> {
+  async replayMove (): Promise<Move> {
     const previous = this.currentMove;
     const next = previous === null ? this.firstMove : previous.next;
     debugAssert(next !== null, "Next button should be disabled if no next move.");
-    const retMove = this.replayMoveUpdateModel(next);
-    if (retMove === null) {
-      // Keep the current pointer and displayed comment at the last successful position.
-      await nextMoveDisplayError(this.message!.message, next, this.size);
-      return null;
+    const needsWarning = this.replayMoveUpdateModel(next) && ! next.dontRepeatMoveWarning;
+    this.currentMove = next;
+    this.saveAndUpdateComments(previous, next);
+    if (needsWarning) {
+      // Show the new position while the dialog is open, not after the UI caller resumes.
+      this.onChange();
+      this.onTreeHighlightChange();
+      await this.displayReplayWarning(next, false);
     }
-    this.currentMove = retMove;
-    this.saveAndUpdateComments(previous, retMove);
-    // UI decides based on non-null return.
-    return retMove;
+    return next;
   }
 
   /// canReplayMove -- Entry Point
@@ -561,25 +560,25 @@ gotoStart (): void {
     const origin = this.currentMove;
     let current = origin;
     let next = current === null ? this.firstMove : current.next;
-    let errorMove: Move | null = null;
+    let warningMove: Move | null = null;
     while (next !== null) {
-      const ret = this.replayMoveUpdateModel(next);
-      if (ret === null) {
-        errorMove = next;
+      const needsWarning = this.replayMoveUpdateModel(next) && ! next.dontRepeatMoveWarning;
+      current = next;  // Replay succeeded even if the move's stone could not be placed.
+      if (needsWarning) {
+        warningMove = current;
         break;
       }
-      current = ret;
       next = current.next;
     }
     // Replay maintains counters and turn order, including when the last node is an edit node.
-    // Publish the last successful position before displaying an error dialog.
+    // Publish the position of the last replayed move before displaying a warning dialog.
     if (current !== null) {
       this.currentMove = current;
       this.saveAndUpdateComments(origin, current);
       this.onChange();
       this.onTreeHighlightChange();
     }
-    if (errorMove !== null) await nextMoveDisplayError(this.message!.message, errorMove, this.size);
+    if (warningMove !== null) await this.displayReplayWarning(warningMove, warningMove.next !== null);
   }
 
 
@@ -587,10 +586,11 @@ gotoStart (): void {
   /// move in the game record. This also handles rendering a move that has only been read from a
   /// file and never displayed in the UI. Rendering here just means its state will be as if it had
   /// been rendered before.  We must lift the next Move or all branch heads so that code elsewhere
-  /// can use their modeled properties.  This returns null if a point is occupied by a conflicting
-  /// stone.  Otherwise the move obj returned is the arg obj.
+  /// can use their modeled properties.  Returns true if this replay needs a first-time warning
+  /// about a different colored board stone.  The caller advances the current pointer and updates
+  /// comments and the UI before showing the warning, even if it stops advancing at this move.
   ///
-  private replayMoveUpdateModel (move: Move): Move | null {
+  private replayMoveUpdateModel (move: Move): boolean {
     // Edit/setup nodes do not place a move stone and do not change nextColor or moveCount.
     if (move.isEditNode) {
       if (! move.rendered) {
@@ -602,25 +602,15 @@ gotoStart (): void {
         this.normalizeRenderedEditNode(move);
       }
       this.applyEditNodeToBoard(move);
-      return move;
+      return false;
     }
-    // Handling normal move (but it could be on a pasted branch and still have issues)
-    let conflictWithEditStone = false;
-    if (! move.isPass) {
-      // Normally there won't be a stone in place because we verify as we go that board locations are
-      // empty, but if we're replaying a branch that was pasted, it may have a move that conflicts.
-      if (! this.board.hasStone(move.row, move.column)) {
-        this.board.addStone(move);
-      } else {
-        // If an edit node placed a stone here, keep that stone on the board and still allow
-        // replaying the move in the tree, but we ignore if the edit stone is the same color.
-        const existing = this.board.moveAt(move.row, move.column);
-        if (existing !== null && existing.isEditNodeStone) {
-          conflictWithEditStone = true;
-        } else {
-          return null; // Caller reports the conflicting board location.
-        }
-      }
+    // Normally the point is empty, but pasted descendants or changing an earlier edit node may
+    // cause a conflict.  Keep the pre-existing board stone on the board, even if its color matches
+    // the recorded move.  The Move in the game tree view node is distinct and determines the move
+    // count and next color.
+    const existing = move.isPass ? null : this.board.moveAt(move.row, move.column);
+    if (! move.isPass && existing === null) {
+      this.board.addStone(move);
     }
     // We've added a stone for move or ignored due to a conflicting stone, now check if first time
     // we've seen this move and need to ready it for rendering.
@@ -632,13 +622,13 @@ gotoStart (): void {
     if (move.whiteIndex < 0 && move.color === StoneColors.White && ! move.isPass) {
       move.whiteIndex = this.nextWhiteIndex();
     }
-    // Only advance the turn and count once the move can be replayed.
+    // Advance the turn/color and count for the recorded move, even if we did not place its stone.
     this.nextColor = oppositeColor(move.color);
     this.moveCount += 1;
     // Recompute captures every time we replay a stone because initial board editing or an earlier
     // edit node update can change the captures.  Unwind needs references to the actual stones
     // removed in this replay, not references from a previous board position.
-    if (! move.isPass && ! conflictWithEditStone) {
+    if (! move.isPass && existing === null) {
       this.checkForKill(move);
       for (const m of move.deadStones) this.board.removeStone(m);
       this.updatePrisoners(move.color, move.deadStones.length);
@@ -646,8 +636,35 @@ gotoStart (): void {
       // Passes and moves that were not placed have no captures, including for a subsequent ko check.
       move.deadStones = [];
     }
-    return move;
+    // Same-color conflicts are generally invisible to the user.  Warn only about a different
+    // color existing stone.
+    return existing !== null && existing.color !== move.color;
   } //replayMoveUpdateModel()
+
+  /// displayReplayWarning explains why the board stone and game tree move (objects) differ.  The
+  /// caller must have committed the replayed position.  Paused is true only if navigating to a
+  /// later destination.
+  ///
+  public async displayReplayWarning (move: Move, paused: boolean): Promise<void> {
+    const existing = this.board.moveAt(move.row, move.column);
+    debugAssert(this.currentMove === move && existing !== null && existing.color !== move.color,
+                "Must display warning at the replayed move with a conflicting board stone.");
+    const col = modelCoordinateToDisplayLetter(move.column);
+    const row = this.size + 1 - move.row;
+    const recordedColor = move.color === StoneColors.Black ? "Black" : "White";
+    const boardColor = existing.color === StoneColors.Black ? "Black" : "White";
+    let msg = `Move ${move.number} is ${recordedColor} at ${col}${row}, but the point is already ` +
+              `occupied by a ${boardColor} stone.  SGFEditor has left the existing stone on the ` +
+              `board and marked its location as the current move.  The game tree retains the ` +
+              `${recordedColor} move.`;
+    if (paused) {
+      msg += "\n\nNavigation paused to show you this situation.  You can continue navigating, " +
+             "and this warning will not be repeated for this move.";
+    }
+    // Flag the live Move when actually issuing the warning, not while computing board changes.
+    move.dontRepeatMoveWarning = true;
+    await this.message.message(msg);
+  }
 
   
   makeWhiteEditStone (stone: Move, parent: Move | null): Move {
@@ -1565,15 +1582,15 @@ readyUnrenderedAdornments (move: Move): void {
   }
   
   /// advanceToMovePath takes a path, where each tuple is a move depth (from root) and the branch
-  /// index to take at that depth.  The branch is -1 for the destination.  Returns false on a replay
-  /// failure (bad path or move conflicts with stone on the board), leaving the model at the last
-  /// successful position.  The caller displays its comment.
+  /// index to take at that depth.  The branch is -1 for the destination.  Returns the replayed
+  /// Move at which to warn about a board placement conflict, or null if no warning is needed.
+  /// The caller displays the current move's comment and updates the UI before any warning.
   ///
-  public advanceToMovePath (path: Array<[number, number]>): boolean {
+  public advanceToMovePath (path: Array<[number, number]>): Move | null {
     debugAssert(this.currentMove === null, "Must be at beginning of empty game board.");
     debugAssert(this.firstMove !== null || path === this.TheEmptyMovePath,
                 "If first move is null, then path must be the empty path.");
-    if (this.firstMove === null) return true;
+    if (this.firstMove === null) return null;
     // Setup for loop ...
     if (path[0][0] === 0) {// taking not main branch from game start
       this.setCurrentBranch(path[0][1]);
@@ -1584,8 +1601,10 @@ readyUnrenderedAdornments (move: Move): void {
       this.setCurrentBranch(0);
     }
     let curMove = this.firstMove!; // Set after possible call to SetCurrentBranch.
-    if (this.replayMoveUpdateModel(curMove) === null) return false;
+    let needsWarning = this.replayMoveUpdateModel(curMove) && ! curMove.dontRepeatMoveWarning;
     this.currentMove = curMove;
+    // Leave the model at the conflicting move itself, not the preceding move.
+    if (needsWarning) return curMove;
     let next = curMove.next;
     // Walk to last move on path ...
     for (const n of path) {
@@ -1596,12 +1615,10 @@ readyUnrenderedAdornments (move: Move): void {
           this.setCurrentBranch(0);
           next = curMove.next; // Update next, now that curMove is updated.
         }
-        if (this.replayMoveUpdateModel(next!) === null) {
-          // Conflicting board location.
-          return false;
-        }
+        needsWarning = this.replayMoveUpdateModel(next!) && ! next!.dontRepeatMoveWarning;
         curMove = next!;
         this.currentMove = curMove;
+        if (needsWarning) return curMove;
         next = curMove.next;
       }
       // Select next moves branch correctly ...
@@ -1611,13 +1628,13 @@ readyUnrenderedAdornments (move: Move): void {
                   "Move path does not match game's tree.");
       this.setCurrentBranch(branch);
       next = curMove.next; // Update next, now that curMove is updated.
-      if (this.replayMoveUpdateModel(next!) === null)
-        return false;
+      needsWarning = this.replayMoveUpdateModel(next!) && ! next!.dontRepeatMoveWarning;
       curMove = next!; // until we get to the end, there is always a next
       this.currentMove = curMove;
+      if (needsWarning) return curMove;
       next = curMove.next;
     }
-    return true;
+    return null;
   } // advanceToMovePath()
 
   /// setCurrentBranch is a helper for UI that changes which branch to take
@@ -1654,6 +1671,10 @@ readyUnrenderedAdornments (move: Move): void {
     const cut_move = this.currentMove;
     debugAssert(cut_move !== null,
                 "Must cut current move, so cannot be initial board state.");
+    // If this game tree move was not placed, unwind will leave the pre-existing stone in place.
+    // Remember that situation before unwinding so we can explain why the stone remains.
+    const existing = cut_move.isPass || cut_move.isEditNode ? null :
+                       this.board.moveAt(cut_move.row, cut_move.column);
     // Unwind move with all game model updates (and saves comments).
     this.unwindMove();
     const prev_move = this.currentMove;
@@ -1675,6 +1696,14 @@ readyUnrenderedAdornments (move: Move): void {
     this.onChange();
     this.onTreeLayoutChange();
     this.onTreeHighlightChange(); // not really needed, but for good measure
+    // This explains the cut itself, regardless of whether replay previously warned.
+    if (existing !== null && existing !== cut_move) {
+      const col = modelCoordinateToDisplayLetter(cut_move.column);
+      const row = this.size + 1 - cut_move.row;
+      void this.message?.message(`The move was removed from the game tree, but the stone at ` +
+                                `${col}${row} remains on the board because it belongs to a ` +
+                                "pre-existing move or edit node.");
+    }
   } // cutMove()
 
   /// cutFirstMove takes a Move that is a first move of the game.  This function cleans up next 
@@ -1812,7 +1841,7 @@ readyUnrenderedAdornments (move: Move): void {
     // Cross-game paste leaves the source game's cut buffer available for another paste.
     if (sameGame) this._cutMove = null;
     await this.replayMove();
-    this.onChange(); // replayMove doesn't signal change, but we know here we've changed things.
+    this.onChange(); // replayMove normally doesn't signal change, but here we've changed things.
     this.onTreeLayoutChange();
   } // pasteMoveInsert()
 
@@ -2165,21 +2194,6 @@ export function liftPropertiesToMove (move: Move): void {
     move.parsedProperties = null;
   move.isLifted = true;
 } //liftPropertiesToMove()
-
-///
-//// Next Move Error Display
-///
-
-/// nextMoveDisplayError reports the move whose location is occupied during replay.  Size is
-/// the board size, for converting the move's row to the displayed coordinate.
-///
-async function nextMoveDisplayError (callback: (msg: string) => Promise<void> | void,
-                                     move: Move, size: number): Promise<void> {
-  const col = modelCoordinateToDisplayLetter(move.column);
-  const row = size + 1 - move.row;
-  await callback(`Cannot replay move ${move.number} (${move.color}) at ${col}${row}: ` +
-                 "there is already a stone on the board at that location.");
-}
 
 ///
 //// Random Numbers for Choosing White Stone Images

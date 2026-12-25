@@ -159,43 +159,39 @@ export default function TreeView ({ treeViewModel, current, className }: Props) 
       g.gotoStart();
     } else
       g.saveCurrentComment(); 
-    const oopsmsg = 
-      "You are replaying moves from a branch that has conflicts with stones on the " +
-      "board.  If you clicked in " +
-      "the tree view, try clicking an earlier node and using arrows to advance to the move.";
-    if (node!.node instanceof Move) { // It is always a Move now.
-      const move = node!.node;
-      if (move.row !== -1 && move.column !== -1 && ! gotoGameTreeMove(move)) {
-        // move is NOT dummy move for start node (-1,-1) of game tree view, so advance to it.
-        // IF hit conflicting move location due to a parsed or pasted node
-        // Do not go back to start, then user sees where the issue is.
-        await g.message?.message(oopsmsg);
-      }
-    }
-    else {
-      debugAssert(true, "Should never see non-move in TreeViewMoveMap!!");
+    let warningMove: Move | null = null;
+    debugAssert(node !== null && node.node instanceof Move, 
+                "Should never see non-move in TreeViewMoveMap!!");
+    const move = node!.node;
+    if (move.row !== -1 && move.column !== -1) {
+      // move is NOT dummy move for start node (-1,-1) of game tree view, so advance to it.
+      warningMove = gotoGameTreeMove(move);
     }
     app.bumpVersion();
     app.bumpTreeLayoutVersion();
     //app.bumpTreeHighlightVersion!();
+    // Redraw the board and game tree at the conflicting move before opening the dialog.
+    // IF warningMove is move target, then we did not pause midway, changes warning to user
+    if (warningMove !== null) await g.displayReplayWarning(warningMove, warningMove !== move);
     // return focus so global keybindings work immediately, not calling focusOnRoot to avid
     // cirular dependencies.
     (document.getElementById("app-focus-root"))?.focus?.();
   }, [app, treeViewMoveMap]); // gameTreeMouseDown()
 
-  function gotoGameTreeMove(move: Move): boolean {
+  /// gotoGameTreeMove returns the move requiring a warning if navigation encounters a board
+  /// placement conflict.
+  function gotoGameTreeMove(move: Move): Move | null {
     const g = app.getGame();
-    //if (!g) return false;
-    let res = true;
+    let warningMove: Move | null = null;
     const path = g.getPathToMove(move);
     if (path !== g.TheEmptyMovePath) {
-      if (! g.advanceToMovePath(path)) res = false; // conflicting stone loc
-      // Do not update UI using move, use CurrentMove because we didn't make it to move's position.
+      warningMove = g.advanceToMovePath(path);
+      // Use CurrentMove since we may have stopped at a conflicting move before the destination.
       const curmove = g.currentMove;
       if (curmove !== null) // Game comments set above from gotoStart()
         app.setComment(curmove.comments);
     }
-    return res;
+    return warningMove;
   }
 
   // Locate the current node’s rect in client coords and adjust scroll if out of view.  Runs after

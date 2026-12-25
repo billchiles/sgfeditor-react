@@ -229,6 +229,7 @@ Important fields:
 * tree links: `previous`, `next`, `branches`
 * identity: `row`, `column`, `color`, `isPass`, `number`
 * captures: `deadStones`
+* transient warning suppression: `dontRepeatMoveWarning` (not saved or copied on paste)
 * review markup: `comment`, `adornments`
 * parse lifecycle: `rendered`, `parsedProperties`
 * edit/setup state: `isEditNode`, `addedBlackStones`, `addedWhiteStones`,
@@ -275,7 +276,8 @@ Core invariant:
 
 * `branches === null` when there are 0 or 1 next moves.
 * If `branches !== null`, `next` points to the selected branch head.
-* Siblings must not occupy the same board point.
+* New ordinary sibling continuations must differ by coordinates or recorded color; imported
+  siblings are preserved.  Opposite-color siblings are not a board occupancy conflict.
 
 ### 4.4 Numbering invariants
 
@@ -456,14 +458,20 @@ Root setup contract:
 
 ### 6.1 Replay normal move
 
-* place move stone (unless pass or replay over an edit stone under the existing occupancy policy)
+* place the recorded move stone unless it is a pass or the point is occupied by any earlier
+  stone.  In the occupied case, retain the exact board Move and advance to the separate recorded
+  Move.  The board highlights the actual stone's location and color; the tree retains the
+  recorded color and move.  Do not replace or recolor either object.
 * on each actual placement, recompute `deadStones` with `checkForKill` before removing those
   stones and updating prisoners.  Earlier root/ancestor edits or paste may change the actual
   captures even for a rendered move.  The list must refer to the actual removed Moves so unwind
   restores them, and the prisoner change must match this replay.  Passes and moves skipped over an
-  edit stone have empty `deadStones` and do not update prisoners.
-* after successful replay, increment `moveCount` and set `nextColor` opposite the recorded B/W color, including passes and replay over an edit stone
-* a rejected replay leaves the board, prisoner counts, turn, move count and current pointer at the previous position
+  occupied point have empty `deadStones` and do not update prisoners.
+* after successful replay, increment `moveCount` and set `nextColor` opposite the recorded B/W color,
+  including passes and replay over an occupied point.
+* same-color occupied replay is silent.  First replay over a different color displays a warning
+  after committing the current position, and sets `dontRepeatMoveWarning` when issuing the warning.
+  This flag does not change comments, dirty state or SGF output.
 * first-time parsed nodes get readied (`rendered` = true transition)
 
 ### 6.2 Replay edit/setup node
@@ -479,9 +487,11 @@ Root setup contract:
 
 ### 6.3 Unwind normal move
 
-* remove stone (if not pass and if game tree Move was placed on the board which doesn't happen if an edit stone conflicts at the Move location)
-* restore captured stones from `deadStones`
-* reverse prisoner / move counter updates
+* remove stone only if not pass and the board Move is the exact recorded Move being unwound.
+  `Board.removeStone()` asserts that the caller supplies the actual board Move.
+* restore captured stones from `deadStones` and reverse prisoner counts only if the recorded
+  stone was placed; a skipped move leaves the earlier board stone intact.
+* reverse the move counter update
 * derive `nextColor` from the last preceding actual B/W move (skipping edit nodes), or from the starting-board color convention if none exists.  This also handles nonalternating imported moves.
 
 ### 6.4 Unwind edit/setup node
@@ -500,7 +510,11 @@ Neither replay nor unwind of an edit node changes `moveCount`, `nextColor` or pr
 * the status area shows the current played-move count, with `**EDIT**` for an edit node
   and `**PASS**` only for an actual pass
 * The constructor, Home, normal unwind to a position before the first played move, and interactive starting-board edits use the same starting-board turn convention: white setup stones imply Black to play; otherwise black setup or a handicap implies White; otherwise Black.  Empty setup arrays alone do not change the color.
-* End relies on replay to maintain move count and turn.  Tree paths use `treeDepth` rather than played-move number; a failed path leaves the model at the last successfully replayed node, whose comment the tree view displays.
+* End relies on replay to maintain move count and turn.  Tree paths use `treeDepth` rather than played-move number.
+  Both stop at a newly warned different-color conflict (including replay of that move); publish
+  its current pointer, comment and UI updates before the dialog.  Repeating the navigation passes
+  through the previously warned move.  If the conflict is at the destination, do not say navigation
+  stopped short.  There is no dialog queue or automatic continuation.
 * New interactive edit nodes have depth one greater than their parent.  Pasted subtrees are renumbered from the destination game count, with zero for edit nodes and consecutive numbers for B/W nodes; depth counts every node.
 
 ---
@@ -599,7 +613,9 @@ persistent original setup recipe.
 
 ### 8.2 Cut/paste subtree contract
 
-* cut removes current subtree after confirmation.  Keybinding: `Ctrl+X` or `Delete`. Remove the current node from the tree, unwind the model (restore captured stones), and set `_cutMove` = cut_move only if cut_move.next !== null (if delete the very last move, do not overwrite the previous cut subtree). UI invalidation and tree-layout ticks fire.
+* cut removes current subtree after confirmation.  Keybinding: `Ctrl+X` or `Delete`. Remove the current node from the tree, unwind the model (restore captured stones), and set `_cutMove` = cut_move only if cut_move.next !== null (if delete the very last move, do not overwrite the previous cut subtree). UI invalidation and tree-layout ticks fire.  If cutting a replayed move
+  that did not place its stone, notify the user after the cut that the actual board stone remains
+  because it belongs to an earlier move or edit node, regardless of any prior replay warning.
 * same-game paste: keybinding `Ctrl+V`; if `canPaste()` is false, show a message.
 * cross-game paste: keybinding `Ctrl+Shift+V`; choose the first other open game in MRU order
   that has a cut subtree.
@@ -611,7 +627,8 @@ persistent original setup recipe.
   UI/layout.  Captures and edit bookkeeping are computed in the destination board context.
 * successful same-game insertion consumes the cut buffer; cross-game paste leaves the source
   buffer available for another paste.  Rejected paste does not consume the cut buffer.
-* moves after the subtree root move may conflict with pre-existing stones on the board, and we don't allow the user to advance past such a conflict
+* moves after the subtree root move may conflict with pre-existing stones on the board.  They
+  replay using the occupied-point policy in 6.1; the stricter subtree-head checks remain.
 
 ---
 
