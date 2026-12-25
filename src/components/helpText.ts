@@ -12,10 +12,10 @@ from buttons in the upper right panel.
 
 QUICK REF KEYBINDINGS (On macOS, command can be used in place of ctrl.)
  * esc -- should always put focus so that global keybindings work
- * replay move, unwind move -- leftarrow, rightarrow
- * go to start -- home, Fn-leftarrow (mac), Cmd-leftarrow (mac)
+ * replay move, unwind move -- rightarrow, leftarrow
+ * go to start -- home, Fn-leftarrow (mac)
  * go to end -- end, Fn-rightarrow, Cmd-rightarrow (mac)
- * Go Back Branch Start -- c-leftarrow
+ * Go Back Branch Start -- c-leftarrow, cmd-leftarrow (mac)
  * Select Branch Up/Down -- uparrow, downarrow
  * Move Branch Up/Down -- c-uparrow, c-downarrow
  * Game Info -- c-i

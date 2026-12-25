@@ -582,13 +582,14 @@ gotoStart (): void {
   }
 
 
-  /// replayMoveUpdateModel updates the board model, next move color, etc., when replaying a
-  /// move in the game record. This also handles rendering a move that has only been read from a
-  /// file and never displayed in the UI. Rendering here just means its state will be as if it had
-  /// been rendered before.  We must lift the next Move or all branch heads so that code elsewhere
-  /// can use their modeled properties.  Returns true if this replay needs a first-time warning
-  /// about a different colored board stone.  The caller advances the current pointer and updates
-  /// comments and the UI before showing the warning, even if it stops advancing at this move.
+  /// replayMoveUpdateModel updates the board model, next move color, etc., when replaying a move in
+  /// the game record.  This also handles rendering a move that has only been read from a file and
+  /// never displayed in the UI.  Rendering here just means its state will be as if it had been
+  /// rendered before.  We must lift the next Move or all branch heads so that code elsewhere can
+  /// use their modeled properties.  Returns true if this replay has a warning situation (for now,
+  /// pre-existing board stone with different color).  The caller advances the current pointer and
+  /// updates comments and the UI before showing the warning, even if it stops advancing at this
+  /// move.
   ///
   private replayMoveUpdateModel (move: Move): boolean {
     // Edit/setup nodes do not place a move stone and do not change nextColor or moveCount.
@@ -1353,7 +1354,7 @@ readyUnrenderedAdornments (move: Move): void {
       this.onChange();
       this.onTreeHighlightChange();
     } else {
-      this.message!.message("Already on highest branch.");
+      this.message!.message("Already on lowest branch.");
     }
     return;
   } // selectBranchDown()
