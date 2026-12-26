@@ -3,7 +3,8 @@ import styles from "./goboard.module.css";
 import  { StoneColors, AdornmentKinds } from "../models/Board";
 import type { StoneColor, Adornment } from "../models/Board";
 import { DEFAULT_BOARD_SIZE } from "../models/Game";
-import { CommandTypes, GameContext, focusOnRoot } from "../models/AppGlobals";
+import { GameContext, focusOnRoot } from "../models/AppGlobals";
+import { CommandTypes } from "../models/game-management";
 import { debugAssert } from "../debug-assert";
 
 /// Stone art (bundled by Vite). These are used as textures for <image/> in the SVG for white stones.

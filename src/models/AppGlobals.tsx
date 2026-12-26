@@ -14,7 +14,9 @@
 /// commentBox has focus.
 
 import React, { useMemo, useRef, useState, useEffect, useCallback } from "react";
-import { Game, createGameFromParsedGame, copyProperties, createGame } from "./Game";
+import { Game, copyProperties } from "./Game";
+import { createGameFromParsedGame, addOrGotoGame, gotoNextGameCmd, removeGame,
+         CommandTypes, type LastCommand } from "./game-management";
 import type { MessageOrQuery } from "./Game";
 //import { StoneColors, Board, Move, parsedToModelCoordinates } from './Board';
 // vscode flags the next line as cannot resolve references, but it compiles and runs fine.
@@ -29,20 +31,6 @@ import type { ConfirmOptions } from "../components/MessageDialog";
 ///
 //// Define types for passing global state to React and command state handlers.
 ///
-
-export const CommandTypes = {
-  NoMatter: "inconsequential-command",
-  GotoNextGame: "goto-next-game",
-  SavePromptHack: "browser-does-not-open-new-after-prompt",
-} as const;
-
-export type CommandType = typeof CommandTypes[keyof typeof CommandTypes];
-
-export type LastCommand =
-  | { type: typeof CommandTypes.NoMatter }
-  | { type: typeof CommandTypes.GotoNextGame; cookie: {idx: number} }
-  | { type: typeof CommandTypes.SavePromptHack; cookie: {dirtyGame: Game} } ;
-
 
 /// AppGlobals is the shape of values bundled together and provided as GameContext to UI handlers.
 ///
@@ -1115,33 +1103,6 @@ async function doOpenButtonCmd (
   // focusOnRoot();
 } // doOpenButtonCmd()
 
-/// addGame adds g to the front of the MRU and makes it the current game, or it moves game at idx to
-/// the front of thr MRU and makes it the current game.
-///
-export function addOrGotoGame (arg: { g: Game } | { idx: number }, curGame: Game, games: Game[],
-                               setGame: (g: Game) => void, setGames: (gs: Game[]) => void,
-                               getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void
-                              ): void {
-  // Remove default game if unused
-  const defaultGame = getDefaultGame();
-  let newGames: Game[] | null = games;
-  let idx: number = "idx" in arg ? arg.idx : 0;
-  if (curGame === defaultGame && ! defaultGame.isDirty) {
-    const defaultIdx = games.indexOf(defaultGame); // if curGame, must be at position 0
-    if (idx > defaultIdx)
-      idx --; // if arg.idx, then game to move is one location less now
-    newGames = games.slice(0, defaultIdx).concat(games.slice(defaultIdx + 1));
-    setDefaultGame(null);
-  }
-  newGames = "idx" in arg ? moveGameToMRU(newGames, idx) : [arg.g, ...newGames];
-  setGames(newGames); 
-  setGame(newGames[0]);
-  newGames[0].setComments(newGames[0].comments);
-  const newCurrent = newGames[0];
-  newCurrent.setComments(newCurrent.currentMove !== null ? newCurrent.currentMove.comments : 
-                                                           newCurrent.comments);
-}
-
 /// CheckDirtySave prompts whether to save the game if it is dirty.  If saving, then it uses the
 /// game filename, or prompts for one if it is null.  New/Open can leave the current game dirty with
 /// an autosave for safety.  When closing is true, delete the autosave on Don't Save, but do not run
@@ -1639,51 +1600,6 @@ async function updateCurrentComment(s: string, curgame: Game): Promise<void> {
 //// Games and Setup Helpers
 ///
 
-/// moveGameToMRU moves an existing game from idx to the front (MRU).
-///
-function moveGameToMRU (games: Game[], idx: number /*, setGame: (g: Game) => void,
-                       setGames: (gs: Game[]) => void */): Game[] {
-  if (idx < 0 || idx >= games.length) throw new Error("Must call with valid index.");
-  const target = games[idx];
-  const rest = games.slice(0, idx).concat(games.slice(idx + 1));
-  const newGames = [target, ...rest];
-  return newGames;
-}
-
-/// gotoNextGameCmd -- Command Entry Point, called from handleKeyPress and removeGame
-///
-async function gotoNextGameCmd
-    (deps : {gameRef: React.MutableRefObject<Game>, 
-             setGame: (g: Game) => void, getGames: () => Game[], setGames: (gs: Game[]) => void, 
-             /* getLastCommand: () => LastCommand,*/ setLastCommand: (c: LastCommand) => void,
-             getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void, 
-             // When invoked as a cmd, these exist, but from removeGame, they don't exist
-             bumpVersion?: () => void, bumpTreeLayoutVersion?: () => void },
-     last: LastCommand): Promise<void> {
-  const games = deps.getGames();
-  if (games.length < 2) {
-    deps.gameRef.current.message?.message("Only one game open currently.  Can't switch games.");
-    deps.setLastCommand( { type: CommandTypes.NoMatter });
-    return;
-  }
-  let idx = 1;
-  if (last.type === CommandTypes.GotoNextGame) {
-    idx = last.cookie.idx;
-    debugAssert(idx < games.length, "Eh?! Consecutive GotoNextGame should never reduce games len.");
-    idx++;
-    // If we rotated through all games, then the games list is completely reversed from when the
-    // user started repeatedly invoking this command.  Now if we promote the last game every time
-    // the user sees each game in order of most recently visited at the time they started the cmd.
-    idx = idx === games.length ? idx - 1 : idx;
-  }
-  deps.gameRef.current.saveCurrentComment();
-  addOrGotoGame({idx}, deps.gameRef.current, games, deps.setGame, deps.setGames,
-                deps.getDefaultGame, deps.setDefaultGame);
-  deps.setLastCommand({ type: CommandTypes.GotoNextGame, cookie: { idx } })
-  deps.bumpVersion?.(); // When invoked as a cmd, these exist, but from removeGame, they don't exist
-  deps.bumpTreeLayoutVersion?.();
-}
-
 /// gameInfoCmd saves the game comment if shown currently, lifts any parsed game properties to
 /// game.miscGameInfo, and launches the dialog.
 ///
@@ -1717,38 +1633,6 @@ async function closeGameCmd (game: Game, deps: CmdDependencies): Promise<void> {
                        true, // closing; a real save failure must leave the game open
                        deps.showMessage!,
                        () => removeGame(deps, game)); // only remove if continuation runs
-}
-
-/// removeGame used in closeGameCmd and doOpenGetFileGame for cleanup.
-/// 
-async function removeGame
-    (deps : {gameRef: React.MutableRefObject<Game>, 
-             setGame: (g: Game) => void, getGames: () => Game[], setGames: (gs: Game[]) => void, 
-             /*getLastCommand: () => LastCommand,*/ setLastCommand: (c: LastCommand) => void,
-             getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void, 
-             // When invoked as a cmd, these exist, but from removeGame, they don't exist
-             bumpVersion?: () => void, bumpTreeLayoutVersion?: () => void }, 
-     game: Game): Promise<void> {
-  const curgame = deps.gameRef.current;
-  let games = deps.getGames();
-  if (game === curgame) {
-    if (games.length > 1) { // Rotate game out of current position, use NoMatter since closing cmd
-      await gotoNextGameCmd(deps, { type: CommandTypes.NoMatter });
-    } else { // No games left, need a default game
-      const newg = createGame(Board.MaxSize, 0, "6.5", null, null,
-        {
-          curGame: curgame, setGame: deps.setGame, getGames: deps.getGames,
-          setGames: deps.setGames, getDefaultGame: deps.getDefaultGame,
-          setDefaultGame: deps.setDefaultGame
-        });
-      // Mark this as a default, so if not used, can toss it.
-      deps.setDefaultGame(newg); // we're closing the only game, so the new game is a default game
-    }
-  }
-  // Either game is not current (no MRU fuss), or we just set up current game and games list.
-  games = deps.getGames();
-  const idx = games.indexOf(game);
-  if (idx !== -1) deps.setGames(games.slice(0, idx).concat(games.slice(idx + 1)));
 }
 
 ///

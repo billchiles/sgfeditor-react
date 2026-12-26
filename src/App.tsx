@@ -13,7 +13,8 @@
 import { useMemo, useRef, useContext, useCallback, useState } from "react";
 import GoBoard from "./components/GoBoard";
 import styles from "./App.module.css";
-import { GameProvider, GameContext, addOrGotoGame } from "./models/AppGlobals";
+import { GameProvider, GameContext } from "./models/AppGlobals";
+import { addOrGotoGame } from "./models/game-management";
 import NewGameDialog from "./components/NewGameDialog";
 import MessageDialog, { type MessageRequest, type ConfirmOptions }  from "./components/MessageDialog";
 import { Game } from "./models/Game";

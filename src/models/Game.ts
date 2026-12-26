@@ -1,5 +1,4 @@
   import { debugAssert } from '../debug-assert';
-import { addOrGotoGame } from './AppGlobals';
 import { Board, Move, StoneColors, oppositeColor, parsedToModelCoordinates,
          parsedLabelModelCoordinates, modelCoordinateToDisplayLetter,
          getParsedCoordinates, flipParsedCoordinates } from './Board';
@@ -1993,121 +1992,16 @@ export function flipCoordinates (coords: string[], size: number, labels: boolean
   }
 }
 
-
 ///
-//// Game Creation and Consumption Helpers
+//// Parsed Move Initialization Helpers
 ///
-
-/// create_parsed_game takes a ParsedGame and the current game (for messaging and poaching UI
-/// callbacks for the new game).  It creates a new Game (which cleans up the current game) and sets
-/// up the first moves so that the user can start advancing through the moves.
-///
-export async function createGameFromParsedGame 
-    (pgame: ParsedGame, curGame: Game, setGame: (g: Game) => void, 
-    setLastCreatedGame: (g: Game | null) => void, getGames: () => Game[],
-     setGames: (gs: Game[]) => void, getDefaultGame: () => Game | null, 
-     setDefaultGame: (g: Game | null) => void):
-    Promise<Game> {
-  const props = pgame.properties; 
-  // Handicap and empty board handicap / all black stones.  Technically, and to be defensive, HA and
-  // AB do not need to agree, and they don't if a user edited the empty board with AB/AW.
-  const handicap = ("HA" in props) ? parseInt(props["HA"][0], 10) : 0;
-  const allBlack: Move[] | null = ("AB" in props) ? createGameFromParsedAB(props) : null;
-  // Get root AW -- NOTE, must set move.whiteIndex after making game object below
-  const allWhite: Move[] | null = ("AW" in props) ? createGameFromParsedAW(props) : null;
-  // Board size (default 19 with info message; enforce only 19)
-  let size = ("SZ" in props) ? parseInt(props["SZ"][0], 10) : Board.MaxSize;
-    // await curGame.message!.message(`"No SZ, size, property in .sgf.  Default is 19x19"`);
-  if (size !== Board.MaxSize) {
-    // TODO: should be user msg and cleanup, this isn't programming error, so no throw
-    throw new SGFError(`Only work with size 19 currently, got ${size}.`);
-  }
-  // Komi
-  const komi = "KM" in props ? props["KM"][0] : (handicap === 0 ? Game.DefaultKomi : "0.5");
-  //
-  // Create new game and clean up current game (throws after this point require model cleanup)
-  const g = createGame(size, handicap, komi, allBlack, allWhite, 
-                       {curGame, setGame, getGames, setGames, getDefaultGame, setDefaultGame});
-  // Assign white stone display variant for newly created user moves.
-  // general hygiene, delete stuff, shouldn't look here again
-  delete props["HA"];
-  delete props["AB"];
-  delete props["AW"];
-  delete props["SZ"];
-  delete props["KM"];
-  setLastCreatedGame(g); // for catch in doOpenGetFile
-  // Players
-  if ("PB" in props) g.playerBlack = props["PB"][0];
-  if ("PW" in props) g.playerWhite = props["PW"][0];
-  // Root comments: C and GC, some apps use C when they should use GC, just grab both.
-  if ("C" in props) g.comments = props["C"][0];
-  if ("GC" in props) g.comments = props["GC"][0] + g.comments;
-  // Initial board adornments (TR/SQ/LB) ...
-  if (props["TR"]) for (const coord of props["TR"]) {
-    const [r, c] = parsedToModelCoordinates(coord);
-    g.startAdornments.push({ kind: AdornmentKinds.Triangle, row: r, column: c });
-  }
-  if (props["SQ"]) for (const coord of props["SQ"]) {
-    const [r, c] = parsedToModelCoordinates(coord);
-    g.startAdornments.push({ kind: AdornmentKinds.Square, row: r, column: c });
-  }
-  if (props["LB"]) for (const token of props["LB"]) {
-    const [r, c, ch] = parsedLabelModelCoordinates(token);
-    g.startAdornments.push({ kind: AdornmentKinds.Letter, row: r, column: c, letter: ch });
-  }
-  // general hygiene, delete stuff, shouldn't look here again
-  delete props["PB"];
-  delete props["PW"];
-  delete props["C"];
-  delete props["GC"];
-  delete props["TR"];
-  delete props["SQ"];
-  delete props["LB"];
-  // Setup remaining model for first moves, comment, etc.
-  g.parsedGame = pgame; 
-  if (pgame.moves !== null) setupFirstParsedMove(g, pgame.moves);
-  pgame.moves = null; // should never need this pointer again, and encountering it is a bug
-  g.setComments(g.comments);
-  return g;
-} //createGameFromParsedGame()
-
-
-/// Assumes "AB" exists.
-function createGameFromParsedAB(props: Record<string, string[]>): Move[] {
-  const handicapStandardLocs = ["dd", "jd", "pd", "dj", "jj", "pj", "dp", "jp", "pp"];
-  return props["AB"].map((coords) => {
-    const [row, col] = parsedToModelCoordinates(coords); 
-    const m = new Move(row, col, StoneColors.Black);
-    if (! handicapStandardLocs.includes(coords)) {
-      // If not handicap loc, mark as an AB stone that could (not)conflict with a replayed move.
-      m.isEditNodeStone = true;
-      m.editParent = null;
-    }
-    m.rendered = false; // setting these two is kind of meaningless, no code should look at them
-    m.isLifted = false;
-    return m;
-  });
-}
-/// Assume "AW" exists.  Does not set m.whiteIndex because no game access, caller sets after making
-/// the game object.
-///
-function createGameFromParsedAW(props: Record<string, string[]>): Move[] {
-  return props["AW"].map((coords) => {
-    const [row, col] = parsedToModelCoordinates(coords);
-    const m = new Move(row, col, StoneColors.White);
-    m.rendered = false; // setting these two is kind of meaningless, no code should look at them
-    m.isLifted = false;
-    return m;
-  });
-}
-
 
 /// setupFirstParsedMove ensures the parsed game's first move (and all first moves of any branches)
 /// is ready for readyForRendering to be called on it.  move is the first move of the game
 /// (or first branch's first move), not a fake first parsed artifact to hold game properties.
 /// 
 ///
-function setupFirstParsedMove (g : Game, move : Move) : Move {
+export function setupFirstParsedMove (g : Game, move : Move) : Move {
   if ("B" in g.parsedGame!.properties || "W" in g.parsedGame!.properties)
     throw new SGFError ("Unexpected move in root parsed node.");
   if ("PL" in g.parsedGame!.properties)
@@ -2140,22 +2034,6 @@ function setupFirstParsedMove (g : Game, move : Move) : Move {
   g.firstMove = move;
   return move;
 } //setupFirstParsedMove()
-
-/// createGame makes the game and makes it current game.  The constructor adds handicap stones to
-/// the board.
-///
-export function createGame (size : number, handicap : number, komi : string, 
-                            handicapStones: Move[] | null = null, all_white : Move[] | null = null,
-                            gamemgt: {curGame: Game, setGame: (g: Game) => void, 
-                                      getGames: () => Game[], setGames: (gs: Game[]) => void,
-                                      getDefaultGame: () => Game | null, 
-                                      setDefaultGame: (g: Game | null) => void}): Game {
-    const g = new Game(size, handicap, komi, handicapStones, all_white);
-    addOrGotoGame({g}, gamemgt.curGame, gamemgt.getGames(), gamemgt.setGame, gamemgt.setGames,
-                  gamemgt.getDefaultGame, gamemgt.setDefaultGame);
-    return g;
-}
-
 
 /// liftPropertiesToMove initializes a parsed move's properties, coordinates, color, and comment.  A
 /// node without B or W is an edit node, including empty and annotation-only nodes.  Later

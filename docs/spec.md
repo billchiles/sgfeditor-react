@@ -24,12 +24,13 @@
 
 ### 2.1 Layers and direction
 
-`UI (React) -> Provider/commands (AppGlobals) -> Model (Game/Board/Move) -> SGF parser/writer`
+`UI (React) -> Provider/commands (AppGlobals) -> Game management -> Model (Game/Board/Move) -> SGF parser/writer`
 
 Directional invariant:
 
 * **UI layer (React):** board rendering, dialogs, tree visualization, keyboard wiring.
 * **Provider/command layer (`AppGlobals`):** app-level state references, command routing, host bridges.
+* **Game management (`game-management`):** game creation, current game selection, MRU ordering, and game removal, using provider-supplied state accessors and callbacks.
 * **Model layer (`Game`, `Board`, `Move`):** game rules, capture logic, tree structure, SGF model semantics, signals UI through callbacks.
 * **SGF parse/print layer:** parsed-node ingestion and SGF generation.
 
@@ -38,6 +39,7 @@ Directional invariant:
 * `src/models/Game.ts`: game-tree operations, replay/unwind, edit mode, SGF generation.
 * `src/models/Board.ts`: board occupancy, Move objects, and stone graph helpers.
 * `src/models/sgfparser.ts`: parse SGF into `ParsedGame` + `Move` graph with raw properties.
+* `src/models/game-management.ts`: application-level game creation, switching, and removal; does not import AppGlobals.
 * `src/models/AppGlobals.tsx`: provider wiring, command routing, hotkeys, autosave/open/save orchestration.
 * `src/components/*`: board, tree, dialogs.
 
@@ -1134,7 +1136,8 @@ main process and requires coordination with the renderer.
 ## 16) Ownership matrix (practical)
 
 * **App shell**: top-level UI composition + dialog visibility, focus root (`#app-focus-root`), overlay wiring (for example, `openNewGameDialog`).  Calls GameProvider commands via context provider.
-* **Provider/AppGlobals**: command orchestration (`openSgf`, `saveSgf`, `saveSgfAs`, `newGame`), host bridges, context / reactive snapshots, `gameRef` (live pointer), `version/bumpVersion`, MRU helpers, global keybindings routing, dirty-check + autosave prechecks.  Calls bridges (`FileBridge`, `AppStorageBridge`, `KeyBindingBridge`), model methods via `gameRef.current`, `MessageOrQuery`.  Does not touch DOM or call UI components directly (only via callbacks).
+* **Provider/AppGlobals**: command orchestration (`openSgf`, `saveSgf`, `saveSgfAs`, `newGame`), host bridges, context / reactive snapshots, `gameRef` (live pointer), `version/bumpVersion`, global keybindings routing, dirty-check + autosave prechecks.  Calls bridges (`FileBridge`, `AppStorageBridge`, `KeyBindingBridge`), model methods via `gameRef.current`, `MessageOrQuery`.  Does not touch DOM or call UI components directly (only via callbacks).
+* **Game management**: creates games and manages the provider-owned games list and current selection using callbacks.  Depends on the model, not the provider.
 * **Model (`Game`,`Board`, `Move`, `Adornment`)**: rules, data / model transformations, invariants, callbacks (signals UI via `onChange()`, prompts via injected `message?: MessageOrQuery`).  Calls callbacks but does not touch browser APIs, React state, bridges directly.
 * **Parser/writer**: SGF parse and serialization fidelity.
 * **Components**: render and user interaction only.  Calls GameProvider commands, reads reactive snapshot.  Modal infrastructure calls App shell callbacks (onClose, onCreate).
