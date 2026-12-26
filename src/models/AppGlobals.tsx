@@ -42,8 +42,6 @@ export type AppGlobals = {
   setGames: (gs: Game[]) => void;
   getDefaultGame: () => Game | null;
   setDefaultGame: (g: Game | null) => void;
-  getLastCreatedGame: () => Game | null;
-  setLastCreatedGame: (g: Game | null) => void;
   getComment: () => string;
   setComment: (text: string) => void;
   // Global render tick that increments whenever the model changes
@@ -147,8 +145,6 @@ type CmdDependencies = {
   setGame: (g: Game) => void;
   getDefaultGame: () => Game | null;
   setDefaultGame: (g: Game | null) => void;
-  getLastCreatedGame: () => Game | null;
-  setLastCreatedGame: (g: Game | null) => void;
   getLastCommand: () => LastCommand;
   setLastCommand: (c: LastCommand) => void;
   startNewGameFlow: () => Promise<void>;
@@ -258,10 +254,6 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
     g.setComments = setComment;    
     bumpVersion();
   }, [bumpVersion, bumpTreeLayoutVersion, bumpTreeHighlightVersion, getComment, setComment]);
-  // originally gpt5 had useState, but need immediate update in model code to clean up bad open file
-  const lastCreatedRef = useRef<Game | null>(null); 
-  const getLastCreatedGame = () => lastCreatedRef.current;
-  const setLastCreatedGame = (g: Game | null) => { lastCreatedRef.current = g; };
   // Set to true when the app receives an OS file-activation (double-click .sgf).
   // We use this to suppress the unnamed autosave prompt on launch; file activation is user intent.
   const fileActivationHappenedRef = useRef<boolean>(false);
@@ -318,8 +310,7 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
       } else {
         await doOpenGetFileGame(filePath, filePath, "", fileBridge, gameRef, appStorageBridge,
                                 openMessageDialog!,
-                                { getLastCreatedGame, setLastCreatedGame, setGame, getGames,
-                                  setGames, getDefaultGame, setDefaultGame, setLastCommand });
+                                { setGame, getGames, setGames, getDefaultGame, setDefaultGame });
         bumpVersion();
         bumpTreeLayoutVersion();
       }
@@ -330,7 +321,7 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
                          getDefaultGame, setDefaultGame, false, // don't delete autosave if no save
                          openMessageDialog!, doOpenContinuation);
   }, [setLastCommand, getGames, setGames, setGame, fileBridge, appStorageBridge,
-      openMessageDialog, getLastCreatedGame, setLastCreatedGame,
+      openMessageDialog,
       getDefaultGame, setDefaultGame, bumpVersion, bumpTreeLayoutVersion]);
   //
   // Wire Electron main-process file activation into the renderer.  Returns the unsubscribe or
@@ -362,7 +353,6 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
       setGames([g]);
       setGame(g);
       setDefaultGame(g); 
-      // Don't set lastCreatedGame (only used when creating a new game throws and needs cleaning up).
     }
     // run once on mount; guard prevents re-entry
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -410,26 +400,15 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
           const data = await appStorageBridge.readText(UNNAMED_AUTOSAVE);
           if (cancelled || fileActivationHappenedRef.current) return;
           if (data === null) throw new Error("Could not read the unnamed autosave.");
-          const curgame = gameRef.current;
-          setLastCreatedGame(null);
-          try {
-            const g = await parseAndCreateGame
-              (null, "", fileBridge, data, gameRef,
-               { curGame: curgame, setGame, setLastCreatedGame, getGames, setGames, getDefaultGame,
-                 setDefaultGame });
-            // Ensure no file association; treat as unsaved content.
-            g.isDirty = true;
-            g.saveCookie = null; g.filename = null; g.filebase = null;
-            bumpVersion();
-            // Keep the recovery file until the recovered game is saved or deliberately discarded.
-          } catch (err) {
-            await discardFailedGameCreation
-              (gameRef, {getLastCreatedGame, setGame, getGames, setGames, getDefaultGame, 
-                setDefaultGame, setLastCommand});
-            throw err;
-          } finally {
-            setLastCreatedGame(null);
-          }
+          const g = await parseAndCreateGame(null, "", fileBridge, data);
+          // Parsing and initialization leave the new game detached.  Recheck startup cancellation
+          // or file activation before publishing the recovered game.
+          if (cancelled || fileActivationHappenedRef.current) return;
+          // Treat as unsaved content with no file association (the constructor's initial state).
+          g.isDirty = true;
+          addOrGotoGame({g}, gameRef.current, getGames(), setGame, setGames,
+                        getDefaultGame, setDefaultGame);
+          // Keep the recovery file until the recovered game is saved or deliberately discarded.
         } else {
           const warning = await tryDeleteAutoSave(appStorageBridge, UNNAMED_AUTOSAVE);
           if (warning !== null) await openMessageDialog(warning);
@@ -575,7 +554,7 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
               bumpTreeHighlightVersion: bumpTreeHighlightVersion,
               commonKeyBindingsHijacked, fileBridge, appStorageBridge, 
               getGames, setGames, setGame, getDefaultGame,
-              setDefaultGame, getLastCreatedGame, setLastCreatedGame, 
+              setDefaultGame,
               getLastCommand, setLastCommand, startNewGameFlow,
               showHelp: () => { openHelpDialog(); },
               showGameInfo: () => { openGameInfoDialog(); },
@@ -616,7 +595,7 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
   const api: AppGlobals = useMemo(
     () => ({game: gameRef.current, getGame, setGame, getGames, setGames,
             getDefaultGame, setDefaultGame,
-            getLastCreatedGame, setLastCreatedGame, getComment, setComment,
+            getComment, setComment,
             version, bumpVersion, autoSaveWarning,
             treeLayoutVersion, bumpTreeLayoutVersion, treeHighlightVersion, bumpTreeHighlightVersion,
             setTreeRemapper,
@@ -1008,9 +987,9 @@ function isEditingTarget (t: EventTarget | null): boolean {
 /// no update if I add the message dialog to CmdDependencies the one place I create them.
 ///
 async function doOpenButtonCmd (
-    {gameRef, bumpVersion, fileBridge, getGames, setGames, setGame, getLastCreatedGame,
-     setLastCreatedGame, setLastCommand, getDefaultGame, setDefaultGame,
-     bumpTreeLayoutVersion, showMessage, appStorageBridge}: CmdDependencies):  Promise<void> {
+    {gameRef, bumpVersion, fileBridge, getGames, setGames, setGame, setLastCommand, getDefaultGame,
+     setDefaultGame, bumpTreeLayoutVersion, showMessage, appStorageBridge}: CmdDependencies) :  
+        Promise<void> {
   setLastCommand({ type: CommandTypes.NoMatter }); 
   //
   // TRYING WEIRD IMPL THAT MAKES THE ENTIRE BODY BE A CONTINUATION PASSED TO checkDirtySave SO THAT
@@ -1048,11 +1027,9 @@ async function doOpenButtonCmd (
       // Show existing game, updating games MRU and current game.
       addOrGotoGame({idx: openidx}, gameRef.current, games, setGame, setGames, getDefaultGame, setDefaultGame);
     } else {
-      // TODO test failures and cleanups or no cleanup needed
       await doOpenGetFileGame(fileHandle, filename, data, fileBridge, gameRef, appStorageBridge,
-                              showMessage!,
-                             {getLastCreatedGame, setLastCreatedGame, setGame, getGames, setGames,
-                              getDefaultGame, setDefaultGame, setLastCommand });
+                              showMessage!, {setGame, getGames, setGames, getDefaultGame, 
+                                             setDefaultGame});
       bumpVersion();
       bumpTreeLayoutVersion();
     }
@@ -1093,9 +1070,9 @@ async function doOpenButtonCmd (
   //   // Show existing game, updating games MRU and current game.
   //   addOrGotoGame({idx: openidx}, gameRef.current, games, setGame, setGames, getDefaultGame, setDefaultGame);
   // } else {
-  //   await doOpenGetFileGame(fileHandle, filename, data, fileBridge, gameRef, 
-  //                          {getLastCreatedGame, setLastCreatedGame, setGame, getGames, setGames,
-  //                           getDefaultGame, setDefaultGame });
+  //   await doOpenGetFileGame(fileHandle, filename, data, fileBridge, gameRef, appStorageBridge,
+  //                          showMessage!,
+  //                          {setGame, getGames, setGames, getDefaultGame, setDefaultGame});
   //   // drawgametree
   //   // focus on stones
   //   bumpVersion();
@@ -1178,54 +1155,32 @@ async function checkDirtySave (g: Game, fileBridge: FileBridge, appStorage: AppS
   }
 } // checkDirtySave()
 
-/// doOpenGetFileGame calls getFileGameCheckingAutoSave wrapped in try/catch and error handling and
-/// cleaning up if a partial new game was created that we need to toss.  If fileHandle is null, then
-/// data must have file contents of the file the user chose to open; otherwise, use fileHandle.
+/// doOpenGetFileGame calls getFileGameCheckingAutoSave wrapped in try/catch and error handling.
+/// If fileHandle is null, then data must have file contents of the file the user chose to open;
+/// otherwise, use fileHandle.  Reading, parsing and initialization complete before registering the
+/// new Game, so failure during any of these steps leaves the current game and MRU list intact.
 ///
 async function doOpenGetFileGame (
-    fileHandle: unknown, filename: string, data: string, fileBridge: FileBridge, 
-    gameref: React.MutableRefObject<Game>, appStorage: AppStorageBridge, 
+    fileHandle: unknown, filename: string, data: string, fileBridge: FileBridge,
+    gameref: React.MutableRefObject<Game>, appStorage: AppStorageBridge,
     showMessage: ShowMessageDialogSig,
-    cleanup: {getLastCreatedGame: () => Game | null, setLastCreatedGame: (g: Game | null) => void,
-              setGame: (g: Game) => void, getGames: () => Game[], setGames: (gs: Game[]) => void,
-              getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void,
-              setLastCommand: (c: LastCommand) => void}) {
+    gamemgt: {setGame: (g: Game) => void, getGames: () => Game[], setGames: (gs: Game[]) => void,
+              getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void}) {
   let warning: string | null = null;
   try {
-    cleanup.setLastCreatedGame(null);
     warning = await getFileGameCheckingAutoSave // THIS IS THE ESSENCE OF THIS FUNCTION
       (fileHandle, filename, fileBridge, data, appStorage, showMessage,
-       {gameRef: gameref, setGame: cleanup.setGame, setLastCreatedGame: cleanup.setLastCreatedGame,
-        getGames: cleanup.getGames, setGames: cleanup.setGames, 
-        getDefaultGame: cleanup.getDefaultGame, setDefaultGame: cleanup.setDefaultGame});
+       {gameRef: gameref, ...gamemgt});
   } catch (err: unknown) {
-    // Restore the previous game before reporting the error, even if the error dialog fails.
-    await discardFailedGameCreation(gameref, cleanup);
     const kind = err instanceof SGFError ? "IO/SGF Error" : "Error";
     console.error(err);
     await gameref.current.message!.message(
       `${kind} opening or reading ${filename}.\n\n${errorDetail(err)}`);
     return;
-  } finally {
-    cleanup.setLastCreatedGame(null);
   }
   // A failure deleting an autosave is not a failure opening the game.
   if (warning !== null) await showMessage(warning);
 } //doOpenGetFileGame()
-
-/// discardFailedGameCreation removes a partially initialized game from the current game and MRU
-/// list.  Both normal Open and startup recovery use this when game creation throws.
-///
-async function discardFailedGameCreation (
-    gameRef: React.MutableRefObject<Game>,
-    cleanup: {getLastCreatedGame: () => Game | null, setGame: (g: Game) => void,
-              getGames: () => Game[], setGames: (gs: Game[]) => void,
-              getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void,
-              setLastCommand: (c: LastCommand) => void}): Promise<void> {
-  const lastg = cleanup.getLastCreatedGame();
-  if (lastg !== null)
-    await removeGame({gameRef, ...cleanup}, lastg);
-}
 
 /// GetFileGameCheckingAutoSave checks the auto save file and prompts user whether to use it.  If we
 /// use the auto save file, then we need to mark game dirty since the file is not up to date.  Keep
@@ -1237,12 +1192,10 @@ async function getFileGameCheckingAutoSave
     (fileHandle: unknown, filename: string, fileBridge: FileBridge, data: string,
      appStorage: AppStorageBridge, showMessage: ShowMessageDialogSig,
      gamemgt: {gameRef: React.MutableRefObject<Game>, setGame: (g: Game) => void,
-               setLastCreatedGame: (g: Game | null) => void,
                getGames: () => Game[], setGames: (gs: Game[]) => void,
                getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void}):
      Promise<string | null> {
   // Check auto save file exisitence and ask user which to use.
-  const curgame = gamemgt.gameRef.current;
   const autoSaveName = getAutoSaveName(filename); // autosave name based on filebase
   let recoveryExists = false;
   let warning: string | null = null;
@@ -1254,84 +1207,61 @@ async function getFileGameCheckingAutoSave
               `Opened the selected file instead.\n\n${errorDetail(err)}`;
     console.warn(warning);
   }
+  let useAutoSave = false;
   if (recoveryExists) {
     const autosSaveTime = await appStorage.timestamp(autoSaveName); 
     const filebase = filename.split(/[/\\]/).pop() ?? filename;
-    if ((autosSaveTime === null || 
-         autosSaveTime > (await fileBridge.getWriteDate(fileHandle) ?? 0)) &&
-        await showMessage(autosSaveTime === null ? 
-                            `Found auto saved file for ${filebase} with unknown date.` :
-                            `Found more recent auto saved file for ${filebase}.`,
-                          {title: "Confirm Opening Autosave", primary: "Open Autosave", 
-                           secondary: "Open Older File"})) { //IF
-      const autodata = await appStorage.readText(autoSaveName);
-      if (autodata === null)
-        throw new Error("Auto save file existed, user chose to open it, but App Storage had no data.");
-      await parseAndCreateGame(null, autoSaveName, fileBridge, autodata, gamemgt.gameRef, 
-                         {curGame: curgame, setGame: gamemgt.setGame, 
-                          setLastCreatedGame: gamemgt.setLastCreatedGame, getGames: gamemgt.getGames, 
-                          setGames: gamemgt.setGames, getDefaultGame: gamemgt.getDefaultGame,
-                          setDefaultGame: gamemgt.setDefaultGame});
-      const nowCurrent = gamemgt.gameRef.current;
-      nowCurrent.saveGameFileInfo(fileHandle, filename);
-      nowCurrent.isDirty = true; // autosave is newer than the on-disk file and "not saved"
-      return null; // keep the recovery file while the game is unsaved
-    } else {// Not using exiting auto save ...
-      await parseAndCreateGame(fileHandle, filename, fileBridge, data, gamemgt.gameRef, 
-                         {curGame: curgame, setGame: gamemgt.setGame, 
-                          setLastCreatedGame: gamemgt.setLastCreatedGame, getGames: gamemgt.getGames, 
-                          setGames: gamemgt.setGames, getDefaultGame: gamemgt.getDefaultGame,
-                          setDefaultGame: gamemgt.setDefaultGame})
-    }
-    return await tryDeleteAutoSave(appStorage, autoSaveName); // opened the older file
-  } else {// no auto saved file to worry about ...
-    await parseAndCreateGame(fileHandle, filename, fileBridge, data, gamemgt.gameRef, 
-                       {curGame: curgame, setGame: gamemgt.setGame, 
-                        setLastCreatedGame: gamemgt.setLastCreatedGame, getGames: gamemgt.getGames, 
-                        setGames: gamemgt.setGames, getDefaultGame: gamemgt.getDefaultGame,
-                        setDefaultGame: gamemgt.setDefaultGame});
-
+    useAutoSave = (autosSaveTime === null ||
+                   autosSaveTime > (await fileBridge.getWriteDate(fileHandle) ?? 0)) &&
+                  await showMessage(autosSaveTime === null ?
+                                    `Found auto saved file for ${filebase} with unknown date.` :
+                                    `Found more recent auto saved file for ${filebase}.`,
+                                    {title: "Confirm Opening Autosave", primary: "Open Autosave",
+                                     secondary: "Open Older File"});
   }
+  let g: Game;
+  if (useAutoSave) {
+    const autodata = await appStorage.readText(autoSaveName);
+    if (autodata === null)
+      throw new Error("Auto save file existed, user chose to open it, but App Storage had no data.");
+    g = await parseAndCreateGame(null, autoSaveName, fileBridge, autodata);
+    g.isDirty = true; // autosave is newer than the on-disk file and "not saved"
+  } else {
+    g = await parseAndCreateGame(fileHandle, filename, fileBridge, data);
+  }
+  // Use the original file identity even when opening its autosave.  Set identity and dirty state
+  // before publishing, so registration and UI callbacks see a fully initialized Game.
+  g.saveGameFileInfo(fileHandle, filename);
+  // Use the live current game and games list at publication, after the asynchronous read.
+  addOrGotoGame({g}, gamemgt.gameRef.current, gamemgt.getGames(), gamemgt.setGame, gamemgt.setGames,
+                gamemgt.getDefaultGame, gamemgt.setDefaultGame);
+  // Keep the recovery file if used or if creation failed.  Delete an unused autosave only after
+  // the original file was successfully opened.
+  if (recoveryExists && ! useAutoSave) return await tryDeleteAutoSave(appStorage, autoSaveName);
   return warning;
 } // getFileGameCheckingAutoSave()
 
-/// parseAndCreateGame parses the SGF contents and creates a new current Game.  If fileHandle is
-/// non-null, read the contents from the file; otherwise, use data.  Browswers without filehandle
+/// parseAndCreateGame parses the SGF contents and creates a new, detached Game.  If fileHandle is
+/// non-null, read the contents from the file; otherwise, use data.  Browsers without filehandle
 /// support return the contents as a string, and autosave recovery from app storage receives the
-/// contents as a strig; hence data.  Callers must handle exceptions from reading, parsing, or
-/// creating the Game.  If an exception occurs after the new Game becomes current, use the Game
-/// recorded by setLastCreatedGame to remove the partially initialized Game and restore a consistent
-/// model.
+/// contents as a string; hence data.  Callers must handle exceptions from reading, parsing, or
+/// creating the Game, and set its file identity and dirty state before registering it.
 ///
-async function parseAndCreateGame (fileHandle: unknown, filename: string, fileBridge: FileBridge,  
-                                   data: string, gameRef : React.MutableRefObject<Game>,
-                                   cleanup: {curGame: Game, setGame: (g: Game) => void,
-                                             setLastCreatedGame: (g: Game | null) => void,
-                                             getGames: () => Game[], 
-                                             setGames: (gs: Game[]) => void,
-                                             getDefaultGame: () => Game | null, 
-                                             setDefaultGame: (g: Game | null) => void}): 
-      Promise<Game> {
+async function parseAndCreateGame (fileHandle: unknown, filename: string, fileBridge: FileBridge,
+                                   data: string): Promise<Game> {
   if (fileHandle !== null) {
     debugAssert(data === "", "If fileHandle non-null, then data should not have contents yet???");
     const tmp = await fileBridge.readText(fileHandle);
     if (tmp !== null)
       data = tmp;
     else {
-      //gameRef.current.message!.message(`Can't read file: ${(fileHandle as any).name}`);
       throw new Error(`Can't read file: ${filename}`);
     }
   } else if (data === "") {
     throw new Error(`File has no data: ${filename || "unnamed game"}`);
   }
   const pg = parseFileToMoves(data);
-  const g = await createGameFromParsedGame(pg, cleanup.curGame, cleanup.setGame, 
-                                           cleanup.setLastCreatedGame, 
-                                           cleanup.getGames, cleanup.setGames,
-                                           cleanup.getDefaultGame, cleanup.setDefaultGame);
-  // 
-  gameRef.current.saveGameFileInfo(fileHandle, filename); // same as g.saveGameFileInfo...
-  return g; 
+  return createGameFromParsedGame(pg);
 } // parseAndCreateGame()
 
 ///

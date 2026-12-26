@@ -30,16 +30,11 @@ export type LastCommand =
 //// Game Creation Helpers
 ///
 
-/// create_parsed_game takes a ParsedGame and the current game (for messaging and poaching UI
-/// callbacks for the new game).  It creates a new Game (which cleans up the current game) and sets
-/// up the first moves so that the user can start advancing through the moves.
+/// createGameFromParsedGame takes a ParsedGame and initializes a new Game, including the first
+/// moves so the user can start advancing through them.  Do not make it current or invoke UI
+/// callbacks here.  The caller publishes the Game only after model and file initialization succeed.
 ///
-export async function createGameFromParsedGame
-    (pgame: ParsedGame, curGame: Game, setGame: (g: Game) => void,
-    setLastCreatedGame: (g: Game | null) => void, getGames: () => Game[],
-     setGames: (gs: Game[]) => void, getDefaultGame: () => Game | null,
-     setDefaultGame: (g: Game | null) => void):
-    Promise<Game> {
+export function createGameFromParsedGame (pgame: ParsedGame): Game {
   const props = pgame.properties;
   // Handicap and empty board handicap / all black stones.  Technically, and to be defensive, HA and
   // AB do not need to agree, and they don't if a user edited the empty board with AB/AW.
@@ -47,27 +42,23 @@ export async function createGameFromParsedGame
   const allBlack: Move[] | null = ("AB" in props) ? createGameFromParsedAB(props) : null;
   // Get root AW -- NOTE, must set move.whiteIndex after making game object below
   const allWhite: Move[] | null = ("AW" in props) ? createGameFromParsedAW(props) : null;
-  // Board size (default 19 with info message; enforce only 19)
+  // Board size (default 19; enforce only 19).  The caller reports any SGFError.
   let size = ("SZ" in props) ? parseInt(props["SZ"][0], 10) : Board.MaxSize;
-    // await curGame.message!.message(`"No SZ, size, property in .sgf.  Default is 19x19"`);
   if (size !== Board.MaxSize) {
-    // TODO: should be user msg and cleanup, this isn't programming error, so no throw
     throw new SGFError(`Only work with size 19 currently, got ${size}.`);
   }
   // Komi
   const komi = "KM" in props ? props["KM"][0] : (handicap === 0 ? Game.DefaultKomi : "0.5");
   //
-  // Create new game and clean up current game (throws after this point require model cleanup)
-  const g = createGame(size, handicap, komi, allBlack, allWhite,
-                       {curGame, setGame, getGames, setGames, getDefaultGame, setDefaultGame});
-  // Assign white stone display variant for newly created user moves.
+  // Create the Game locally so any further initialization error leaves the current game and MRU intact.
+  const g = new Game(size, handicap, komi, allBlack, allWhite);
+  // The constructor assigns white stone display variants for root AW stones.
   // general hygiene, delete stuff, shouldn't look here again
   delete props["HA"];
   delete props["AB"];
   delete props["AW"];
   delete props["SZ"];
   delete props["KM"];
-  setLastCreatedGame(g); // for catch in doOpenGetFile
   // Players
   if ("PB" in props) g.playerBlack = props["PB"][0];
   if ("PW" in props) g.playerWhite = props["PW"][0];
@@ -99,7 +90,6 @@ export async function createGameFromParsedGame
   g.parsedGame = pgame;
   if (pgame.moves !== null) setupFirstParsedMove(g, pgame.moves);
   pgame.moves = null; // should never need this pointer again, and encountering it is a bug
-  g.setComments(g.comments);
   return g;
 } //createGameFromParsedGame()
 
@@ -152,7 +142,7 @@ export function createGame (size : number, handicap : number, komi : string,
 //// Game List and Selection Helpers
 ///
 
-/// removeGame used in closeGameCmd and doOpenGetFileGame for cleanup.
+/// removeGame used in closeGameCmd to remove a game the user closes.
 ///
 export async function removeGame
     (deps : {gameRef: MutableRefObject<Game>,

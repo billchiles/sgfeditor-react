@@ -137,7 +137,6 @@ Packaging / installer:
   * `getGame() / setGame()`
   * `getGames() / setGames()` (MRU list semantics)
   * `getDefaultGame() / setDefaultGame()`
-  * `getLastCreatedGame() / setLastCreatedGame()`
   * `getComment() / setComment()` (uncontrolled textarea bridge)
   * `version` + `bumpVersion()` (UI redraw token)
   * Commands: `openSgf()`, `saveSgf()`, `saveSgfAs()`
@@ -146,25 +145,21 @@ Packaging / installer:
 
 ### 3.2 Current-game and game list references
 
-The app keeps mutable non-visual state in refs (`games`, `defaultGame`, `lastCreatedGame`,
-`gameRef`) so command handlers always see current values synchronously and avoid unnecessary
-re-renders.
+The app keeps mutable non-visual state in refs (`games`, `defaultGame`, `gameRef`) so command
+handlers always see current values synchronously and avoid unnecessary re-renders.
 
-The app maintains `games`, `defaultGame`, and `lastCreatedGame` using **`useRef`** instead of `useState`.
+The app maintains `games` and `defaultGame` using **`useRef`** instead of `useState`.
 Because no visible UI element depends directly on the number or list of open games, reactivity is unnecessary and was removed to prevent redundant re-renders.  Also, command logic needs to see immediate (synchronous) changes to properly manage the games list, whether there is a default game, etc., and avoid unnecessary re-renders.  Changes can't be UI version tick based, or commands don't see immediate changes.
 
 ```ts
 const gamesRef = useRef<Game[]>([]);
 const defaultGameRef = useRef<Game | null>(null);
-const lastCreatedGameRef = useRef<Game | null>(null);
 ```
 
 Access is provided through helper lambdas rather than direct mutation:
 
 ```ts
 const getGames = () => gamesRef.current;
-const setLastCreatedGame = (g: Game | null) => { lastCreatedGameRef.current = g; };
-const getLastCreatedGame = () => lastCreatedGameRef.current;
 const setDefaultGame = (g: Game | null) => { defaultGameRef.current = g; };
 const getDefaultGame = () => defaultGameRef.current;
 ```
@@ -959,7 +954,7 @@ Autosave may remain when:
 * user switches games (open / MRU rotation)
 * user declines save during game switch
 * user recovers an autosave (keep it until successful explicit save or deliberate discard)
-* loading recovery fails (discard a partially created Game, not the recovery file)
+* loading recovery fails (leave the existing game and MRU intact, retain the recovery file)
 * autosave fails (retain dirty state, warn in status area; shutdown autosave is best effort)
 
 ### Renderer ownership
@@ -972,8 +967,9 @@ Main process never manipulates autosave files directly.
 Open SGF file flow:
 
   1. `checkDirtySave` → optional Save/Don't Save prompt; await the save and run the continuation at most once (sync or async).  Cancelling Save As continues without saving.  Actual save failure reports an error; New/Open can proceed if the user chooses Continue without Saving, but Close Game must leave the game open.
-  2. Picker/file read → parse → model from parsed tree.  Cancellation is a no-op; IO failure is reported.
-  3. If matching autosave exists with newer or unknown timestamp, prompt whether to recover it.  If yes, mark **dirty** and keep recovery data.
+  2. Picker/file selection.  If a matching autosave exists with newer or unknown timestamp, prompt whether to recover it.
+  3. Read and parse the chosen contents, then initialize a detached Game.  Set the original file identity and, if recovering the autosave, mark **dirty**.  Only then register the Game and make it current.  Cancellation is a no-op; read, parse and initialization failures leave the existing game and MRU intact and are reported.
+  4. Keep a recovered autosave; remove an unused matching autosave only after the original file opens successfully.  Startup unnamed recovery likewise initializes the unsaved Game before registration.
 
 Save game/file flow:
 
