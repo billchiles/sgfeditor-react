@@ -18,19 +18,11 @@ declare global { // doesn't pollute global scope due to export {}
       readText (path: string): Promise<string>;
       writeText (path: string, data: string): Promise<boolean>;
       timestamp (path: string): Promise<number>;
-      setCloseStateHandler? (
-        handler: () => { dirtyCount: number, dirtyFilenames: string[] }
-      ): () => void;
-      setSaveBeforeCloseHandler? (
-        handler: () => Promise<boolean> | boolean
-      ): () => void;
-      setDiscardAutosaveBeforeCloseHandler? (
-        handler: () => Promise<boolean> | boolean
-      ): () => void;
-      onOpenFile? (handler: (path: string) => void): () => void;
-      // NOTE: onFinalSaveRequest is DEAD.  The main.ts proc never fires this now in lieu of
-      // app:query-close-state, app:save-before-close, and app:discard-autosave-before-close.
-      onFinalSaveRequest? (handler: () => Promise<void> | void): () => void;
+      initStartupFileActivation (): Promise<string | null>;
+      onOpenFile (handler: (path: string) => void): () => void;
+      onAppCloseRequest (handler: () => Promise<boolean>): () => void;
+      confirmAppClose (dirtyFilenames: string[]):
+        Promise<"promptEach" | "saveAll" | "save" | "discard" | "cancel">;
     };
   }
 }

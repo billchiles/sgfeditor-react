@@ -41,10 +41,35 @@ export default function App() {
   const setComment = (text: string) => {
     if (commentRef.current) commentRef.current.value = text;
   };
-  // Modal visibility lives here so the provider can ask us to open it.
-  const [showNewGameDlg, setShowNewGameDlg] = useState(false);
-  const [showHelpDlg, setShowHelpDlg] = useState(false);
-  const [showGameInfoDlg, setShowGameInfoDlg] = useState(false);
+  // New Game, Help and Game Info are foreground dialogs.  Visibility is React state, but the
+  // owning command must await a promise until the dialog has finished its work or cancelled.
+  // Claim the live request before applying changes so repeated Create/OK/Escape can't complete
+  // it twice.  Validation that leaves a form open does not complete the request.
+  type FormDialog = "new" | "help" | "info";
+  const [formDialog, setFormDialog] = useState<FormDialog | null>(null);
+  const formRequestRef = useRef<{ kind: FormDialog; resolve: () => void;
+                                  reject: (err: unknown) => void } | null>(null);
+  function openFormDialog (kind: FormDialog): Promise<void> {
+    debugAssert(formRequestRef.current === null, "Only one foreground form dialog at a time.");
+    return new Promise<void>((resolve, reject) => {
+      formRequestRef.current = { kind, resolve, reject };
+      setFormDialog(kind);
+    });
+  }
+  function finishFormDialog (kind: FormDialog, work?: () => void): void {
+    const req = formRequestRef.current;
+    if (req === null || req.kind !== kind) return;
+    formRequestRef.current = null;
+    setFormDialog(null);
+    try {
+      // This is the continuation of the command that opened the form, not a new command.
+      // Keep ownership until Create/OK has actually applied changes.  Reject on errors so the
+      // owning command can report them and release its input barrier normally.
+      if (work !== undefined) work();
+      req.resolve();
+    } catch (err) { req.reject(err); }
+    finally { document.getElementById("app-focus-root")?.focus(); }
+  }
   const [msgReq, setMsgReq] = useState<MessageRequest | null>(null);
   // This message function is what GameProvider makes available as openMessageDialog.  The
   // request holds the Promise's resolve/reject callbacks.  A button continuation may open another
@@ -53,15 +78,17 @@ export default function App() {
     return new Promise<boolean>((resolve, reject) => { setMsgReq({ text, opts, resolve, reject }); });
   }
   return (<GameProvider getComment={getComment} setComment={setComment}
-                        openNewGameDialog={() => setShowNewGameDlg(true)} 
-                        openHelpDialog={() => setShowHelpDlg(true)}
-                        openGameInfoDialog={() => setShowGameInfoDlg(true)} 
+                        openNewGameDialog={() => openFormDialog("new")}
+                        openHelpDialog={() => openFormDialog("help")}
+                        openGameInfoDialog={() => openFormDialog("info")}
                         openMessageDialog={message} >
             <AppContent commentRef={commentRef} />
-            <NewGameOverlay open={showNewGameDlg} onClose={() => setShowNewGameDlg(false)}
+            <NewGameOverlay open={formDialog === "new"}
+                            onComplete={work => finishFormDialog("new", work)}
                             message={(t) => message(t).then(() => {})} />
-            <HelpOverlay open={showHelpDlg} onClose={() => setShowHelpDlg(false)}/>
-            <GameInfoOverlay open={showGameInfoDlg} onClose={() => setShowGameInfoDlg(false)} />
+            <HelpOverlay open={formDialog === "help"} onClose={() => finishFormDialog("help")}/>
+            <GameInfoOverlay open={formDialog === "info"}
+                             onComplete={work => finishFormDialog("info", work)} />
             <MessageDialog open={msgReq !== null} message={msgReq}
                            // Close only this request, not a newer one opened by its continuation.
                            onClose={() => setMsgReq(req => req === msgReq ? null : req)} />
@@ -119,16 +146,19 @@ function AppContent({
   //
   // Rendering ...
   return (
-    <div className={styles.appShell}>
+    <>
       {/* Focus target used when pressing Esc to ensure all keybindings are working.
-          I could add to GoBoard tabIndex={-1} and an id instead of this div. 
-          Tabindex -1 programmatically sets focus but user can't tab-nav to it */}
+          I could add to GoBoard tabIndex={-1} and an id instead of this div.
+          Tabindex -1 programmatically sets focus but user can't tab-nav to it.
+          Keep this outside the inert command content so a command can return focus here even
+          before its async work completes.  The global key handler blocks keys while busy. */}
       <div
         id="app-focus-root"
-        tabIndex={-1} 
+        tabIndex={-1}
         style={{ position: "absolute", width: 1, height: 1, overflow: "hidden", outline: "none" }}
         aria-hidden={undefined}
       />
+    <div id="app-command-content" className={styles.appShell}>
       {/* Go Board */}
       <div className={styles.leftPane}>
         <GoBoard responsive useStonesAndGrain /> 
@@ -142,28 +172,26 @@ function AppContent({
         <div className={styles.panel}>
           <div className={styles.buttonRow}>
             <button className={styles.btn} 
-                    onClick={() => { if (g?.editMode) g.exitEditMode();
-                                     appGlobals?.newGame(); }}
+                    onClick={() => { void appGlobals?.newGame(); }}
                     title="Alt-n">
               New
             </button>
             <button
               className={styles.btn}
-              onClick={() => { if (g?.editMode) g.exitEditMode(); appGlobals?.openSgf(); }}
+              onClick={() => { void appGlobals?.openSgf(); }}
             >
               Open
             </button>
             <button
               className={styles.btn}
-              onClick={() => { if (g?.editMode) g.exitEditMode(); appGlobals?.saveSgf(); }}
+              onClick={() => { void appGlobals?.saveSgf(); }}
               title="c-s"
             >
               Save
             </button>
             <button
               className={styles.btn}
-              onClick={() => { if (g?.editMode) g.exitEditMode();
-                               appGlobals?.saveSgfAs(); }}  // calls saveAsCommand via provider
+              onClick={() => { void appGlobals?.saveSgfAs(); }} // calls saveAsCommand via provider
               title="c-shift-s"
             >
               Save As…
@@ -177,7 +205,7 @@ function AppContent({
             </button> */}
             <button
               className={styles.btn}
-              onClick={() => { if (g?.editMode) g.exitEditMode(); appGlobals?.showHelp(); }}
+              onClick={() => { void appGlobals?.showHelp(); }}
               title="F1"
             >
               Help
@@ -186,8 +214,8 @@ function AppContent({
               className={`${styles.btn} ${g && g.editMode ? styles.btnBranchActive : ""}`}
               title="Toggle edit move mode (F2)"
               onClick={() => {
-                if (! g) return;
-                g.toggleEditMode();
+                if (appGlobals === null) return;
+                void appGlobals.runCommand(() => appGlobals.getGame().toggleEditMode());
               }}>
               AB/AW
             </button>
@@ -230,11 +258,16 @@ function AppContent({
                 boxSizing: "border-box",
                 resize: "vertical"
               }}
-              onBlur={() => {if (!g) return;
-                             if (g.saveCurrentComment()) {
-                               g.onChange();
-                               g.onTreeHighlightChange();
-                     }}}
+              onBlur={() => {
+                // Capture the live displayed game, not the render-time game.  A command may
+                // explicitly blur this textarea to protect it during an async operation.
+                if (appGlobals === null) return;
+                const current = appGlobals.getGame();
+                if (current.saveCurrentComment()) {
+                  current.onChange();
+                  current.onTreeHighlightChange();
+                }
+              }}
             />
           </div>
 
@@ -250,30 +283,31 @@ function AppContent({
       {/* Portal-based modal dialogs live outside normal stacking/context.  Dialog owns its state. */}
       {/* Ended up moving Dialog to <App/> so provider can open it via openNewGameDialog) */}
     </div>
+    </>
   );
 } // AppContent()
 
 ///
 //// Dialog Overlays to 
 
-/// Renders the New Game dialog inside the game provider's context
-function NewGameOverlay ({ open, onClose, message, }: 
-                         { open: boolean; onClose: () => void;
+/// Renders the New Game dialog inside the game provider's context.  onComplete claims the
+/// dialog request before running Create's model changes, and resolves the owning command after.
+function NewGameOverlay ({ open, onComplete, message, }:
+                         { open: boolean; onComplete: (work?: () => void) => void;
                            message: (text: string) => Promise<void>; }) {
   const appGlobals = useContext(GameContext);
-  if (!appGlobals) return null;
+  if (appGlobals === null) return null;
   return (
     <NewGameDialog
       open={open}
-      onClose={onClose}
-      onCreate={({ white, black, handicap, komi }) => {
+      onClose={() => onComplete()}
+      onCreate={({ white, black, handicap, komi }) => onComplete(() => {
         const g = new Game(19, handicap, komi.trim());
         g.playerWhite = white;
         g.playerBlack = black;
-        addOrGotoGame({ g }, appGlobals.game, appGlobals.getGames(), appGlobals.setGame, 
+        addOrGotoGame({ g }, appGlobals.getGame(), appGlobals.getGames(), appGlobals.setGame,
                       appGlobals.setGames, appGlobals.getDefaultGame, appGlobals.setDefaultGame);
-        onClose();
-      }}
+      })}
       defaults={{
         handicap: 0, //appGlobals.getGame().handicap ?? 0,
         komi: appGlobals.getGame().komi ?? "6.5",
@@ -289,17 +323,21 @@ function HelpOverlay({ open, onClose }: { open: boolean; onClose: () => void }) 
 }
 
 /// Renders the Game Info dialog inside the provider's context and applies line-by-line diffs like C#.
-function GameInfoOverlay({ open, onClose }: { open: boolean; onClose: () => void }) {
+function GameInfoOverlay({ open, onComplete }:
+                        { open: boolean; onComplete: (work?: () => void) => void }) {
   const app = useContext(GameContext);
-  if (!app) return null;
+  if (app === null) return null;
   const g = app.game;
   if (!g) return null;
   return (
     <GameInfoDialog
       open={open}
-      onClose={onClose}
+      onClose={() => onComplete()}
       game={g}
-      onConfirm={(dlgFields) => {
+      onConfirm={(dlgFields) => onComplete(() => {
+        // The command owns the form until the user confirms or cancels.  Use the live accessor
+        // for the handler; the render-time game above is for painting the form.
+        const g = app.getGame();
         // See what changed and save to model.
         if (dlgFields.playerBlack !== g.playerBlack) 
           { g.playerBlack = dlgFields.playerBlack; g.isDirty = true; }
@@ -339,55 +377,59 @@ function GameInfoOverlay({ open, onClose }: { open: boolean; onClose: () => void
         saveOrDelete("RE", dlgFields.RE); // should confirm form is b+2, b+2.5, b+resign, etc. format.
         // Signal UI updates in case some edit is visible, like game comment or future proofing.
         g.onChange();
-        onClose();
-        // Return focus to app root (same pattern as NewGameDialog)
-        requestAnimationFrame(() => document.getElementById("app-focus-root")?.focus());
-      }}
+      })}
     />
   );
 } // GameInfoOverlay() 
 
 function MoveNavCommandButtons() {
   const app = useContext(GameContext);
-  // ok to use appglobals.game instead of gameref because these callbacks update when game/version
-  // change, so they won't become stale closures binding to an inactive game.  If they might become
-  // stale relative to the active game, we can close over gameref whose contents/current get updated
-  // with game changes.
   debugAssert(app !== null, "Anytime MoveNavCommandButtons() runs, GameContext is initialized?!!");
-  const game = app.game; 
-  const bumpVersion = app.bumpVersion;
-  // Guards if context not ready -- not-not if undefined flows out of no game first render.
+  // Use app.game to determine button availability when rendering.  React re-renders this component
+  // when the game or version changes.  The command callbacks use app.getGame() to fetch the live
+  // game from gameRef.current.  This closes over a ref rather than a value in React code because
+  // the ref's current property can change independently of React rendering and recreating closures
+  // (possible race condition).  Recheck whether navigation is possible using the live game after
+  // runCommand accepts the command, since button availability was determined using the game state
+  // at the time of the last render.
+  const game = app.game;
   const canPrev = game.canUnwindMove(); // !!game?.canUnwindMove(); -> excessively defensive gpt5
   const canNext = game.canReplayMove();
   // home, prev, next, end buttons
-  const onHome = useCallback(async () => {
-    if (! game.gotoStart || !bumpVersion) return;
-    if (game.editMode) game.exitEditMode();
-    game.gotoStart(); // signals onchange
-    // bumpVersion();
-  }, [game, bumpVersion]);
-  const onPrev = useCallback(async () => {
-    if (! game.unwindMove || !bumpVersion) return;
-    if (!game.canUnwindMove()) return;
-    if (game.editMode) game.exitEditMode();
-    game.unwindMove(); // unwindmove call onchange and always returns a move
-  }, [game, bumpVersion]);
-  const onNext = useCallback(async () => {
-    // apparently need tests like these for first renders that just punt, but not sure if this ever
-    // fires what the UI would look like.  Can't invoke this command until all UI and game is loaded.
-    if (! game.replayMove || !bumpVersion) return; 
-    if (! game.canReplayMove()) return;
-    if (game.editMode) game.exitEditMode();
-    await game.replayMove();
-    bumpVersion(); // call this because captured stones changes board.
-    app.bumpTreeHighlightVersion();
-  }, [game, bumpVersion]);
-  const onEnd = useCallback(async () => {
-    if (! game.gotoLastMove || !bumpVersion) return;
-    if (! game.canReplayMove()) return;
-    if (game.editMode) game.exitEditMode();
-    await game.gotoLastMove(); // signals onchange
-  }, [game, bumpVersion]);
+  const onHome = useCallback(() => {
+    void app.runCommand(() => {
+      const game = app.getGame();
+      if (! game.canUnwindMove()) return;
+      if (game.editMode) game.exitEditMode();
+      game.gotoStart(); // signals onchange
+    });
+  }, [app]);
+  const onPrev = useCallback(() => {
+    void app.runCommand(() => {
+      const game = app.getGame();
+      if (! game.canUnwindMove()) return;
+      if (game.editMode) game.exitEditMode();
+      game.unwindMove(); // unwindmove call onchange and always returns a move
+    });
+  }, [app]);
+  const onNext = useCallback(() => {
+    void app.runCommand(async () => {
+      const game = app.getGame();
+      if (! game.canReplayMove()) return;
+      if (game.editMode) game.exitEditMode();
+      await game.replayMove();
+      app.bumpVersion(); // call this because captured stones changes board.
+      app.bumpTreeHighlightVersion();
+    });
+  }, [app]);
+  const onEnd = useCallback(() => {
+    void app.runCommand(() => {
+      const game = app.getGame();
+      if (! game.canReplayMove()) return;
+      if (game.editMode) game.exitEditMode();
+      return game.gotoLastMove(); // signals onchange
+    });
+  }, [app]);
   // Branches reporting button
   // Need to declare next two vars so they are in scope for branchesLabel computation.
   let branchesCount = 0;

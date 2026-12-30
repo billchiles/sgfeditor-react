@@ -106,13 +106,16 @@ export default function MessageDialog ({ open, message, onClose, }:
   const finish = async (confirmed: boolean) => {
     if (handledRequest.current === message) return;
     handledRequest.current = message;
+    // Close this request's UI now, NOT its promise.  A continuation can open another dialog
+    // (including the New Game form) and await its completion.  The old confirmation must not
+    // cover that form or intercept its keys while awaiting.  App closes only this request.
+    // onClose schedules React state; it does not await or consume the browser user gesture.
+    onClose();
     try {
       await (confirmed ? opts?.onConfirm?.() : opts?.onCancel?.());
       resolve(confirmed);
     } catch (err) {
       reject(err);
-    } finally {
-      onClose(); // App only closes this request, not one opened by the callback.
     }
   };
   const primary = opts?.primary ?? "OK";

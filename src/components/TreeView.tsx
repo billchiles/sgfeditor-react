@@ -149,33 +149,36 @@ export default function TreeView ({ treeViewModel, current, className }: Props) 
       }
     }
     if (!found) return; // User did not click on node.
-    // Reset board before advancing to move.
-    //const move = n!.node as Move; total fucking lie in typescript returns non-null for everthing.
-    const g = app.getGame();
-    if (g.editMode) {
-      g.exitEditMode();
-    }
-    if (g.currentMove !== null) { 
-      g.gotoStart();
-    } else
-      g.saveCurrentComment(); 
-    let warningMove: Move | null = null;
-    debugAssert(node !== null && node.node instanceof Move, 
-                "Should never see non-move in TreeViewMoveMap!!");
-    const move = node!.node;
-    if (move.row !== -1 && move.column !== -1) {
-      // move is NOT dummy move for start node (-1,-1) of game tree view, so advance to it.
-      warningMove = gotoGameTreeMove(move);
-    }
-    app.bumpVersion();
-    app.bumpTreeLayoutVersion();
-    //app.bumpTreeHighlightVersion!();
-    // Redraw the board and game tree at the conflicting move before opening the dialog.
-    // IF warningMove is move target, then we did not pause midway, changes warning to user
-    if (warningMove !== null) await g.displayReplayWarning(warningMove, warningMove !== move);
-    // return focus so global keybindings work immediately, not calling focusOnRoot to avid
-    // cirular dependencies.
-    (document.getElementById("app-focus-root"))?.focus?.();
+    // Hit testing is read-only.  Own all navigation and warning dismissal after a real hit.
+    await app.runCommand(async () => {
+      // Reset board before advancing to move.
+      //const move = n!.node as Move; total fucking lie in typescript returns non-null for everthing.
+      const g = app.getGame();
+      if (g.editMode) {
+        g.exitEditMode();
+      }
+      if (g.currentMove !== null) {
+        g.gotoStart();
+      } else
+        g.saveCurrentComment();
+      let warningMove: Move | null = null;
+      debugAssert(node !== null && node.node instanceof Move,
+                  "Should never see non-move in TreeViewMoveMap!!");
+      const move = node!.node;
+      if (move.row !== -1 && move.column !== -1) {
+        // move is NOT dummy move for start node (-1,-1) of game tree view, so advance to it.
+        warningMove = gotoGameTreeMove(move);
+      }
+      app.bumpVersion();
+      app.bumpTreeLayoutVersion();
+      //app.bumpTreeHighlightVersion!();
+      // Redraw the board and game tree at the conflicting move before opening the dialog.
+      // IF warningMove is move target, then we did not pause midway, changes warning to user
+      if (warningMove !== null) await g.displayReplayWarning(warningMove, warningMove !== move);
+      // return focus so global keybindings work immediately, not calling focusOnRoot to avid
+      // cirular dependencies.
+      (document.getElementById("app-focus-root"))?.focus?.();
+    });
   }, [app, treeViewMoveMap]); // gameTreeMouseDown()
 
   /// gotoGameTreeMove returns the move requiring a warning if navigation encounters a board

@@ -76,15 +76,19 @@ export default function Modal({ open, onClose, children, contentStyle, labelledB
     // const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const onKeyDown = (e: KeyboardEvent) => {
+      // A validation message can sit above New Game.  Only the topmost portal handles Escape
+      // and Tab; otherwise Escape would also cancel the form and release its owning command.
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      if (contentRef.current !== dialogs[dialogs.length - 1]) return;
       if (e.key === "Escape") {
         e.stopPropagation();
         e.preventDefault();
         onClose();
-        // return focus so global keybindings work immediately, not calling focusOnRoot to avid
-        // cirular dependencies.
+        // Don't steal focus from an underlying form or a newer dialog opened by a continuation.
         requestAnimationFrame(() => {
-          const root = document.getElementById("app-focus-root");
-          root?.focus();
+          if (document.querySelector('[role="dialog"][aria-modal="true"]') === null &&
+              document.activeElement === document.body)
+            document.getElementById("app-focus-root")?.focus();
         });
       }
       if (e.key === "Tab") {

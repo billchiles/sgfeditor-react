@@ -64,6 +64,9 @@ export default function NewGameDialog({ open, onClose, onCreate, defaults, messa
   const [white, setWhite]       = useState<string>("");
   const [black, setBlack]       = useState<string>("");
   const whiteRef = useRef<HTMLInputElement | null>(null);
+  // A validation message is a child of the still-active New Game command.  Don't submit or
+  // cancel the form again while that message is waiting to be dismissed.
+  const validationPendingRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
@@ -80,10 +83,25 @@ export default function NewGameDialog({ open, onClose, onCreate, defaults, messa
 
   const handleCreate = (e?: any) => {
     e?.preventDefault();
+    if (validationPendingRef.current) return;
     const h = parseInt(handicapText.trim() === "" ? "0" : handicapText, 10);
     if (!Number.isFinite(h) || h < 0 || h > 9) {
       //window.alert("Handicap must be an integer from 0–9 (use 0 for no handicap).");
-      message("Handicap must be an integer from 0–9 (use 0 for no handicap)."); 
+      const active = document.activeElement;
+      validationPendingRef.current = true;
+      // This UI event handler does not start another command.  The original New Game command
+      // is awaiting completion of the form, and we prevent completing it while this validation
+      // message is outstanding.  The command therefore cannot finish before message dismissal.
+      void message("Handicap must be an integer from 0–9 (use 0 for no handicap).")
+        .catch(console.error).finally(() => {
+          validationPendingRef.current = false;
+          // The validation dialog closes, not New Game.  Restore form focus after it is gone.
+          requestAnimationFrame(() => {
+            const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+            if (active instanceof HTMLElement && active.isConnected && dialogs.length !== 0 &&
+                dialogs[dialogs.length - 1].contains(active)) active.focus();
+          });
+        });
       return;
     }
     const k = (komi.trim() === "" ? "6.5" : komi.trim());
@@ -91,13 +109,9 @@ export default function NewGameDialog({ open, onClose, onCreate, defaults, messa
     onCreate({ white: white.trim(), black: black.trim(), handicap: h, komi: k, });  };
 
   const close = () => {
+    if (validationPendingRef.current) return;
+    // App completes the form request and restores root focus, including on Cancel or Escape.
     onClose();
-    // return focus so global keybindings work immediately, not calling focusOnRoot to avid
-    // cirular dependencies.
-    requestAnimationFrame(() => {
-      const root = document.getElementById("app-focus-root") as HTMLElement | null;
-      root?.focus();
-    });
   };
 
   return (

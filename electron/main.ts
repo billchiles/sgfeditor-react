@@ -33,8 +33,14 @@ const preloadAbs = path.join(__dirname, preloadRel);
 //// App Lifecycle Callbacks/Hooks
 ///
 
-/// If we receive a file-open request before the renderer is ready, stash it here.
+/// Non-null only when the application was launched with an SGF file to open and the renderer
+/// has not yet consumed that path.  Subsequent file activations never set this variable.
+let startupFilePath: string | null = null;
+/// Retain the first subsequent OS file-open request while the renderer is not ready.
 let pendingOpenPath: string | null = null;
+/// The renderer has installed its onOpenFile callback and called initStartupFileActivation.
+/// Loading a page is not sufficient to establish that React is ready to receive activations.
+let rendererReady = false;
 
 /// Single-instance behavior:
 /// - Windows/Linux: activation file arrives on argv, and a second activation starts a second
@@ -46,26 +52,38 @@ if (! gotLock) {
   process.exit(0);
 }
 
-app.on("second-instance", (_event, argv) => {
-  const p = extractSgfPathFromArgv(argv);
-  if (p) requestOpenFile(p);
+app.on("second-instance", (_event, argv, workingDirectory) => {
+  // Relative arguments belong to the second process's working directory, not ours.
+  const p = extractSgfPathFromArgv(argv, workingDirectory);
+  if (p !== null) requestOpenFile(p);
   else focusMainWindow();
 });
 
-/// macOS file activation (Finder double-click)
+/// macOS file activation (Finder double-click).  AppKit delivers launch-time file opens
+/// before applicationDidFinishLaunching, which Electron uses for its ready event.
+/// Register before ready and distinguish initial launch from subsequent activation here.
+///
 app.on("open-file", (event, p) => {
   event.preventDefault();
-  if (p) requestOpenFile(p);
+  if (p === "") return;
+  if (! app.isReady()) {
+    if (startupFilePath === null)
+      startupFilePath = p;
+  } else {
+    requestOpenFile(p);
+  }
 });
 
 app.whenReady().then(() => {
   if (process.platform !== "darwin") {
     Menu.setApplicationMenu(null); // remove default app menus on Windows/Linux.
   }
- createWindow();
-  // Windows/Linux initial activation (argv on first launch)
-  const initial = extractSgfPathFromArgv(process.argv);
-  if (initial) pendingOpenPath = initial;
+  // Windows/Linux file association launches supply argv.  Also support direct executable
+  // invocation on macOS, without overriding a launch-time open-file event.
+  if (startupFilePath === null)
+    startupFilePath = extractSgfPathFromArgv(process.argv, process.cwd());
+  // Establish launch intent BEFORE loading the renderer, not when it finishes loading.
+  createWindow();
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
@@ -77,13 +95,18 @@ app.on("window-all-closed", () => {
   app.quit(); // stop mac from keeping dead app running and making new random windows
 });
 
-/// requestOpenFile is used by second app instance detection to stash the file path, ensure main
-/// window is active, and try to send the file to the renderer.  Mac-OS uses this by default.
+/// Subsequent OS file activation, not the file that launched the application.  Retain one
+/// request if the renderer has not subscribed yet.  Once ready, hand ownership to the
+/// renderer immediately; it decides whether a foreground command can execute or must wait.
 ///
 function requestOpenFile (filePath: string) {
-  pendingOpenPath = filePath;
   focusMainWindow();
-  sendOpenFileToRenderer(filePath);
+  if (mainWindow === null || ! rendererReady) {
+    if (pendingOpenPath === null)
+      pendingOpenPath = filePath;
+    return;
+  }
+  mainWindow.webContents.send("app:open-file", filePath);
 }
 
 /// Main window singleton for file-activation (single instance) and focus behavior.
@@ -96,27 +119,11 @@ function focusMainWindow () {
   mainWindow.focus();
 }
 
-/// sendOpenFileToRenderer handles stashing path until we can reliably send it to renderer, or
-/// sending it if renderer is ready.
-///
-function sendOpenFileToRenderer (filePath: string) {
-  if (! mainWindow) {
-    pendingOpenPath = filePath;
-    return;
-  }
-  // If the renderer hasn't finished loading, stash and send after did-finish-load.
-  if (mainWindow.webContents.isLoadingMainFrame()) {
-    pendingOpenPath = filePath;
-    return;
-  }
-  mainWindow.webContents.send("app:open-file", filePath);
-}
-
-/// Extract an SGF file path from argv (Windows/Linux) or from any caller-provided list.
+/// Extract an SGF file path from argv (file association or direct executable invocation).
 /// Notes:
 /// - In Windows dev, argv includes electron.exe + app path + args.
 /// - We only accept existing files to avoid treating flags as paths.
-function extractSgfPathFromArgv (argv: string[]): string | null {
+function extractSgfPathFromArgv (argv: string[], workingDirectory: string): string | null {
   for (let arg of argv) {
     if (! arg) continue;
     arg = arg.trim(); // Trim whitespace
@@ -130,7 +137,8 @@ function extractSgfPathFromArgv (argv: string[]): string | null {
     }
     if (! arg.toLowerCase().endsWith(".sgf")) continue;
     try {
-      if (fs.existsSync(arg) && fs.statSync(arg).isFile()) return arg;
+      const filePath = path.resolve(workingDirectory, arg);
+      if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) return filePath;
     } catch {
       // ignore
     }
@@ -143,6 +151,30 @@ function extractSgfPathFromArgv (argv: string[]): string | null {
 ///
 
 ipcMain.handle("ping", () => "pong");
+
+/// The renderer registers its onOpenFile callback before invoking this operation.  Return the
+/// initial launch path exactly once, separately from subsequent OS file activations.  The
+/// renderer's startup command is still reserved while this exchange is in progress.
+///
+ipcMain.handle("app:init-startup-file-activation", (event): string | null => {
+  if (mainWindow === null || event.sender !== mainWindow.webContents ||
+      event.senderFrame !== mainWindow.webContents.mainFrame)
+    throw new Error("Unexpected renderer initializing file activation.");
+
+  // There is no await here, so another main-process event cannot intervene between taking
+  // ownership of these paths and marking the renderer ready.  A subsequent activation may
+  // reach the renderer before the Promise for the initial path resolves; that is fine
+  // because the renderer defers subsequent commands until its startup command completes.
+  const initial = startupFilePath;
+  startupFilePath = null;
+  rendererReady = true;
+  if (pendingOpenPath !== null) {
+    const p = pendingOpenPath;
+    pendingOpenPath = null;
+    event.sender.send("app:open-file", p);
+  }
+  return initial;
+});
 
 // ipcMain.handle("dialog:open", async () => {
 //   const res = await dialog.showOpenDialog({
@@ -194,16 +226,52 @@ ipcMain.handle("file:timestamp", async (_e, p: string) => (await fsp.stat(p)).mt
 ///
 
 /// CLOSING:
-/// 
-/// Closing uses RPC over Electron IPC:
-///   * app:query-close-state -- ask renderer for a summary of dirty open games
-///   * app:save-before-close -- ask renderer to save all dirty open games 
-///   * app:discard-autosave-before-close -- ask renderer to discard autosaves
-/// These close-related channels are a tiny app-specific request/reply layer built on top of
-/// Electron IPC.  We still use IPC underneath, but the renderer code talks in terms of app
-/// operations like "query close state" or "save before close" instead of raw ipc messages.
-/// Main owns the native window close event and prompt policy; renderer owns Game state,
-/// saving, and autosave cleanup.
+/// Main owns the native window close event.  The renderer executes the entire application close
+/// command under runCommand, including deciding which confirmations to display, saving games,
+/// and deleting autosaves.  Main supplies a native confirmation dialog as an IPC system service,
+/// just as it supplies the native file pickers.  Only a positive reply from the renderer approves
+/// closing the native window.
+///
+/// app:close-request and app:close-result are the main-to-renderer request/reply pair.
+/// app:confirm-close is a renderer-to-main invoke that displays a native dialog.
+
+/// Display the multiple-game overview or the individual game confirmation.  The renderer owns
+/// the loop over dirty games; main only presents the requested choices and returns the answer.
+///
+type AppCloseChoice = "promptEach" | "saveAll" | "save" | "discard" | "cancel";
+ipcMain.handle("app:confirm-close", async (event, dirtyFilenames: string[]): Promise<AppCloseChoice> => {
+  const win = mainWindow;
+  if (win === null || event.sender !== win.webContents ||
+      event.senderFrame !== win.webContents.mainFrame || dirtyFilenames.length === 0)
+    throw new Error("Unexpected application close confirmation request.");
+
+  if (dirtyFilenames.length > 1) {
+    const result = await dialog.showMessageBox(win, {
+      type: "question", title: "Unsaved Games",
+      message: `You have unsaved changes in ${dirtyFilenames.length} games.`,
+      detail: "Choose Prompt for Each to decide whether to save each game individually, " +
+              "or choose Save All.\n\n" + dirtyFilenames.join("\n"),
+      buttons: ["Prompt for Each", "Save All", "Cancel Close"],
+      defaultId: 0, cancelId: 2, noLink: true,
+    });
+    if (result.response === 0) return "promptEach";
+    if (result.response === 1) return "saveAll";
+    return "cancel";
+  }
+
+  const filename = dirtyFilenames[0];
+  const unnamed = filename === "unnamed";
+  const result = await dialog.showMessageBox(win, {
+    type: "question", title: "Unsaved Game",
+    message: `Save changes to ${unnamed ? "the unnamed game" : filename} before closing?`,
+    detail: unnamed ? "Choosing Save will open a Save As dialog." : undefined,
+    buttons: ["Save", "Don’t Save", "Cancel Close"],
+    defaultId: 0, cancelId: 2, noLink: true,
+  });
+  if (result.response === 0) return "save";
+  if (result.response === 1) return "discard";
+  return "cancel";
+});
 
 const devUrl = process.env.ELECTRON_START_URL || process.env.VITE_DEV_SERVER_URL;
 
@@ -235,86 +303,53 @@ function createWindow () {
     }
   });
   mainWindow = win; // Set global The Window for single instancing
-  // Flush any pending file open once the renderer is ready.
-  win.webContents.on("did-finish-load", () => {
-    if (pendingOpenPath) {
-      const p = pendingOpenPath;
-      pendingOpenPath = null;
-      win.webContents.send("app:open-file", p);
+  rendererReady = false;
+  // A full renderer reload loses the application's callback registration.  Wait for its
+  // new initialization IPC before sending more activations.  Do not replay a consumed
+  // startupFilePath.  Same-document navigation does not replace the renderer application.
+  win.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
+    if (mainWindow === win && isMainFrame && ! isInPlace)
+      rendererReady = false;
+  });
+  win.webContents.on("render-process-gone", () => {
+    if (mainWindow === win)
+      rendererReady = false;
+  });
+  win.on("closed", () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+      rendererReady = false;
     }
   });
-  // Cleanup on system window close check game dirty state, prompts to save, cleans up autodave.
-  // Asks renderer for game state.
-  win.on("closed", () => {if (mainWindow === win) mainWindow = null;});
   let isClosing = false;
   let closeApproved = false;
-  // Hook window close so we can prompt for the open games' dirty state.
+  // Keep the native window open until the renderer has completed its application close command.
+  // Ignore repeated native close requests, and requests before the renderer is ready.  The
+  // renderer also refuses close while another foreground command (including startup) is executing.
   win.on("close", async (e) => {
-    // Only our own win.close() after a successful handshake may fall through.  A second user
-    // close during a pending save must not bypass the handshake.
-    if (closeApproved) return;
+    if (closeApproved) {
+      closeApproved = false; // Consume the approval for this native close event.
+      return;
+    }
     e.preventDefault();
-    if (isClosing) return;
+    if (isClosing || ! rendererReady) return;
     isClosing = true;
     try {
-      const closeState = 
-        await requestRendererValue<{ dirtyCount: number, dirtyFilenames: string[] }>(
-          win, "app:query-close-state", "app:query-close-state-result");
-      if (closeState === null) {
-        await dialog.showMessageBox(win, 
-                                    {type: "error", message: "Could not check unsaved games.",
-                                     detail: 
-                                     "The application will remain open.  Try closing again."});
-        isClosing = false;
-        return;
-      }
-      const dirtyCount = closeState.dirtyCount;
-      const dirtyFilenames = closeState.dirtyFilenames;
-      if (dirtyCount > 0) {
-        const onlyOne = dirtyCount === 1;
-        const title = onlyOne ? "Unsaved Game" : "Unsaved Games";
-        const message = onlyOne ? `Save changes to ${dirtyFilenames[0]}?` : 
-                                  `Save changes to ${dirtyCount} games?`;
-        const unnamed = dirtyFilenames.indexOf("unnamed");
-        if (unnamed !== -1) dirtyFilenames[unnamed] += " ... (will open Save As dialog) ...";
-        const detail = ! onlyOne ? dirtyFilenames.join("\n") : undefined;
-        const result = await dialog.showMessageBox(win, { // main proc, normal desktop app dialog
-          type: "question", buttons: onlyOne ? ["Save", "Don’t Save", "Cancel App Close"] : 
-                                               ["Save All", "Don’t Save", "Cancel App Close"],
-          defaultId: 0, cancelId: 2, noLink: true,
-          title: title, message: message, detail: detail,});
-        if (result.response === 0) { // request renderer to save
-          const saved = await requestRendererValue<boolean>(
-            // 1m timeout for saving and any SaveAs dialogs.  Null means no confirmation; keep
-            // the app open so the user can finish saving and then try closing again.
-            win, "app:save-before-close", "app:save-before-close-result", 60000);
-          if (saved === null || ! saved) {
-            if (saved === null)
-              await dialog.showMessageBox(
-                win, {type: "error", message: "Could not confirm that games were saved.",
-                      detail: "The application will remain open."});
-            isClosing = false;
-            return; // if failed or user-cancelled SaveAs, abort app closing
-          }
-        } else if (result.response === 1) { // user explicitly abandoned changes, discard autosaves
-          await requestRendererValue<boolean>(
-            win, "app:discard-autosave-before-close", "app:discard-autosave-before-close-result");
-        } else { // user cancelled closing app, so preserve autosaves and keep app open
-          isClosing = false;
-          return;
-        }
-      } else { // no dirty games, autosave should have been cleaned up, but make sure
-        await requestRendererValue<boolean>(
-          win, "app:discard-autosave-before-close", "app:discard-autosave-before-close-result");
-      }
+      const approved = await requestAppClose(win);
+      if (! approved || win.isDestroyed() || ! rendererReady) return;
+      // runCommand in the renderer has returned.  We accept the small handoff interval before
+      // closing the window rather than introducing a separate renderer shutdown reservation.
       closeApproved = true;
       win.close();
     } catch (err) {
       closeApproved = false;
-      console.error("Error during close handling?  Or user took longer to save, no problem:", err);
+      console.error("Could not complete application close:", err);
+    } finally {
+      // A refused or cancelled close can be retried.  On approval, let the native close event
+      // consume closeApproved rather than assuming the event dispatches inside win.close().
       isClosing = false;
     }
-});
+  });
 
   if (process.platform !== "darwin") {
     win.setMenuBarVisibility(false); // keeps users from using alt key to show menus.
@@ -336,29 +371,48 @@ function createWindow () {
 } // createWindow()
 
 
-/// requestRendererValue<T> is a small RPC helper over Electron IPC.  It lets the main process get
-/// data from the renderer.  The main process owns the window close event, and the renderer owns
-/// the Game/isDirty.  For calling from renderer to main, we use ipcRenderer.
+/// Identify the one outstanding close request so a reply from a previous renderer document
+/// cannot approve a later close.  There is no time limit on the user's save decisions.
+let nextAppCloseRequestId = 0;
+
+/// Send the close request and await the renderer's approval.  A reload, renderer exit, or
+/// destruction abandons the handshake; an unresponsive renderer is not treated as approval.
 ///
-async function requestRendererValue<T> (win: BrowserWindow, requestChannel: string,
-                                        responseChannel: string, timeoutMs = 2000,): Promise<T | null> {
-  return await new Promise<T | null>((resolve) => {
+function requestAppClose (win: BrowserWindow): Promise<boolean> {
+  const contents = win.webContents;
+  const requestId = ++nextAppCloseRequestId;
+  return new Promise<boolean>((resolve) => {
     let settled = false;
-    const timer = setTimeout(() => { // timeout in case renderer never responds
+    const finish = (approved: boolean) => {
       if (settled) return;
       settled = true;
-      ipcMain.removeListener(responseChannel, onReply);
-      resolve(null);
-    }, timeoutMs);
-    const onReply = (_event: Electron.IpcMainEvent, payload: T) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      ipcMain.removeListener(responseChannel, onReply);
-      resolve(payload);
+      ipcMain.removeListener("app:close-result", onReply);
+      contents.removeListener("render-process-gone", onGone);
+      contents.removeListener("destroyed", onGone);
+      contents.removeListener("did-start-navigation", onNavigation);
+      resolve(approved);
     };
-    ipcMain.on(responseChannel, onReply);
-    win.webContents.send(requestChannel); // send request (for isDirty for example)
+    const onReply = (event: Electron.IpcMainEvent, id: number, approved: boolean) => {
+      if (id !== requestId || event.sender !== contents ||
+          event.senderFrame !== contents.mainFrame) return;
+      finish(approved === true);
+    };
+    const onGone = () => finish(false);
+    const onNavigation = (_event: Electron.Event, _url: string, isInPlace: boolean,
+                          isMainFrame: boolean) => {
+      if (isMainFrame && ! isInPlace) finish(false);
+    };
+    // Install listeners before sending so every reply or renderer teardown can settle the request.
+    ipcMain.on("app:close-result", onReply);
+    contents.on("render-process-gone", onGone);
+    contents.on("destroyed", onGone);
+    contents.on("did-start-navigation", onNavigation);
+    try {
+      contents.send("app:close-request", requestId);
+    } catch (err) {
+      console.error("Could not request application close:", err);
+      finish(false);
+    }
   });
 }
 

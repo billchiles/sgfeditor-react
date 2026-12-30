@@ -1299,9 +1299,10 @@ readyUnrenderedAdornments (move: Move): void {
   ///
 
   /// selectBranchUp -- Command Entry Point makes one branch higher/earlier in the branches array 
-  /// the current branch and fixes curmove's next pointer.
+  /// the current branch and fixes curmove's next pointer.  Await dismissal of any message so
+  /// the initiating command does not finish while the message is still displayed.
   ///
-  selectBranchUp () {
+  async selectBranchUp (): Promise<void> {
     const curmove = this.currentMove;
     let branches = null;
     let next = null;
@@ -1323,15 +1324,15 @@ readyUnrenderedAdornments (move: Move): void {
       this.onChange();
       this.onTreeHighlightChange()
     } else {
-      this.message!.message("Already on highest branch.");
+      await this.message!.message("Already on highest branch.");
     }
     return;
   } // selectBranchUp()
 
   /// selectBranchDown -- Command Entry Point makes one branch lower/later in the branches array the
-  /// current branch and fixes curmove's next pointer.
+  /// current branch and fixes curmove's next pointer.  Await dismissal of any message as above.
   ///
-  selectBranchDown () {
+  async selectBranchDown (): Promise<void> {
     const curmove = this.currentMove;
     let branches = null;
     let next = null;
@@ -1353,7 +1354,7 @@ readyUnrenderedAdornments (move: Move): void {
       this.onChange();
       this.onTreeHighlightChange();
     } else {
-      this.message!.message("Already on lowest branch.");
+      await this.message!.message("Already on lowest branch.");
     }
     return;
   } // selectBranchDown()
@@ -1459,7 +1460,7 @@ readyUnrenderedAdornments (move: Move): void {
   /// Otherwise, it adds the new adornment.  If the kind is letter, and all letters A..Z have been 
   /// used, then this informs the user.
   ///
-  toggleAdornment (kind: AdornmentKind, row: number, col: number): void {
+  async toggleAdornment (kind: AdornmentKind, row: number, col: number): Promise<void> {
     const move = this.currentMove;
     const arr = this.adornmentsFor(move);
     const i = arr.findIndex(a => a.row === row && a.column === col && a.kind === kind);
@@ -1474,15 +1475,16 @@ readyUnrenderedAdornments (move: Move): void {
     const a = this.addAdornment(move, row, col, kind, null);
     if (a === null) { //&& kind === AdornmentKinds.Letter) {
       // ASYNC MODEL / REACT STYLE vs C#/XAML
-      // gpt5 wants this void to declare we are ignoring the promise explicitly.  fire and forget.
-      // gpt5 wants the model code purely synchronous, but ok if need to confirm an action.
+      // Previously we used void here to declare we were ignoring the promise (fire and forget)
+      // and keep this model function synchronous.  Now the initiating command must await message
+      // dismissal as well as model updates, so await the message and have callers await us.
       // Need to ensure no useful work occurs after an await if the caller 1) does not await and
       // continues executing when the promise comes back and 2) the caller relies on all work in the
       // callee to be done.  We had one example that typescript didn't flag: I think gotoLastMove's
       // event handler caller didn't await, and more model state changed after the message box.
       // You can void foo() in typescript to fire and forget, as well as foo().catch(() => {}) in
       // case it could have an error to avoid unhandled rejected promises.
-      void this.message.message("All 26 letters (A–Z) are already used on this node.");
+      await this.message.message("All 26 letters (A–Z) are already used on this node.");
     } else {
       this.isDirty = true;
       this.onChange();
@@ -1667,7 +1669,7 @@ readyUnrenderedAdornments (move: Move): void {
   /// must be invoked on a current move.  It leaves the game state with the previous move 
   /// or initial board as the current state.
   ///
-  public cutMove (): void {
+  public async cutMove (): Promise<void> {
     const cut_move = this.currentMove;
     debugAssert(cut_move !== null,
                 "Must cut current move, so cannot be initial board state.");
@@ -1696,11 +1698,13 @@ readyUnrenderedAdornments (move: Move): void {
     this.onChange();
     this.onTreeLayoutChange();
     this.onTreeHighlightChange(); // not really needed, but for good measure
-    // This explains the cut itself, regardless of whether replay previously warned.
+    // This explains the cut itself, regardless of whether replay previously warned.  Publish all
+    // model/UI changes above before awaiting the message, and do not finish the Cut command
+    // until the user dismisses it.
     if (existing !== null && existing !== cut_move) {
       const col = modelCoordinateToDisplayLetter(cut_move.column);
       const row = this.size + 1 - cut_move.row;
-      void this.message?.message(`The move was removed from the game tree, but the stone at ` +
+      await this.message?.message(`The move was removed from the game tree, but the stone at ` +
                                 `${col}${row} remains on the board because it belongs to a ` +
                                 "pre-existing move or edit node.");
     }

@@ -13,7 +13,7 @@
 /// It also handles global keybindings, handleKeyPress, which ignores input when dialogs are up, or
 /// commentBox has focus.
 
-import React, { useMemo, useRef, useState, useEffect, useCallback } from "react";
+import React, { useMemo, useRef, useState, useEffect, useLayoutEffect, useCallback } from "react";
 import { Game, copyProperties } from "./Game";
 import { createGameFromParsedGame, addOrGotoGame, gotoNextGameCmd, removeGame,
          CommandTypes, type LastCommand } from "./game-management";
@@ -61,12 +61,14 @@ export type AppGlobals = {
 
   // UI commands exposed to components:
   //
-  showHelp: () => void;
-  showGameInfo: () => void; // ask App.tsx to open the Game Info dialog
+  showHelp: () => Promise<void>;
+  showGameInfo: () => Promise<void>; // ask App.tsx to open the Game Info dialog
   // File I/O provided by src/platforms/bridges.ts declarations
   // Promise<void> is style choice because it feels like a command, not a query, and the caller
   // doesn't need the file contents because the openSGF handler creates the new game and model state.
   showMessage: ProviderProps["openMessageDialog"];
+  // Independent UI commands acquire ownership here; their internal helpers do not acquire again.
+  runCommand: (work: () => void | Promise<void>) => Promise<void>;
   openSgf: () => Promise<void>;
   saveSgf: () => Promise<void>;
   saveSgfAs: () => Promise<void>;
@@ -94,7 +96,8 @@ export type AppGlobals = {
 /// closure around gameref, but when the closure is not recomputed, gameref.current is always the
 /// current game.  But setting gameref.current causes no re-rendering.
 ///
-/// A basic pattern:
+/// A basic pattern (note, I realized I needed to use useRef so that current game updated
+/// immediately and not after a render when useState updates):
 ///     const [game, setGame] = useState<Game>(initialGame); // state for selected game (drives UI)
 ///     const gameRef = useRef<Game>(game); // ref pointing always to the current for commands/logic
 ///
@@ -139,6 +142,7 @@ type CmdDependencies = {
   commonKeyBindingsHijacked: boolean; // true in browser, false in Electron
   fileBridge: FileBridge;
   appStorageBridge: AppStorageBridge;
+  getPendingAutoSave: GetPendingAutoSave;
   //size: number;
   getGames: () => Game[];
   setGames: (gs: Game[]) => void;
@@ -147,9 +151,11 @@ type CmdDependencies = {
   setDefaultGame: (g: Game | null) => void;
   getLastCommand: () => LastCommand;
   setLastCommand: (c: LastCommand) => void;
+  isCommandInProgress: () => boolean;
+  runCommand: AppGlobals["runCommand"];
   startNewGameFlow: () => Promise<void>;
-  showHelp: () => void;
-  showGameInfo: () => void;
+  showHelp: () => Promise<void>;
+  showGameInfo: () => Promise<void>;
   showMessage: ShowMessageDialogSig;
 };
 
@@ -161,14 +167,17 @@ type ProviderProps = {
   getComment: () => string;
   setComment: (text: string) => void;
   // Let the provider ask the shell UI (App) to show the New Game dialog (portal lives in App.tsx)
-  // App provides these as callbacks to the provider.
-  openNewGameDialog: () => void; 
-  openHelpDialog: () => void;
-  openGameInfoDialog: () => void;
+  // App provides these as callbacks to the provider.  The promises settle when the dialog's
+  // user action and associated model changes complete, not when its visibility is set.
+  openNewGameDialog: () => Promise<void>;
+  openHelpDialog: () => Promise<void>;
+  openGameInfoDialog: () => Promise<void>;
   openMessageDialog: ShowMessageDialogSig;
 };
 
 type ShowMessageDialogSig = (text: string, opts?: ConfirmOptions) => Promise<boolean>;
+// Fetch the live Promise at recovery-file access/cleanup, not at command entry.
+type GetPendingAutoSave = () => Promise<boolean> | null;
 
 ///
 //// GameProvider (HUGE function that gathers all state, passes it to children, and loads up
@@ -254,9 +263,24 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
     g.setComments = setComment;    
     bumpVersion();
   }, [bumpVersion, bumpTreeLayoutVersion, bumpTreeHighlightVersion, getComment, setComment]);
-  // Set to true when the app receives an OS file-activation (double-click .sgf).
-  // We use this to suppress the unnamed autosave prompt on launch; file activation is user intent.
-  const fileActivationHappenedRef = useRef<boolean>(false);
+  // Retain the absolute file path of a subsequent OS file-open request delivered by preload.
+  // The initial launch path is supplied separately by initStartupFileActivation below.
+  // Retain a subsequent path if startup or another command is executing, so we can open it later.
+  // Keep the path bound while executing the file-open command as well, so we can ignore
+  // additional/multiple OS file-open requests without needing another flag.  Null means no OS
+  // file-open request is waiting or executing.
+  const pendingFileActivationRef = useRef<string | null>(null);
+  // Changing a ref doesn't cause React to render, so use bumpActivationVersion to request a
+  // render.  We don't need to read the state value, so omit the first destructuring binding.
+  // Incrementing the state requests a render, which gives the file activation effect another
+  // opportunity to execute the pending file-open command.  runCommand also requests a render
+  // when it finishes if there is a pending file-open request.
+  const [, bumpActivationVersion] = useState(0);
+  //
+  // Autosave is background work, NOT a foreground command.  Its Promise tells us both
+  // whether a writer is pending and when it has finished, without making the UI inert.
+  const pendingAutoSaveRef = useRef<Promise<boolean> | null>(null);
+  const getPendingAutoSave = useCallback<GetPendingAutoSave>(() => pendingAutoSaveRef.current, []);
   //
   // PLATFORM BRIDGES
   //const isElectron = !!(window as any)?.process?.versions?.electron;
@@ -276,6 +300,165 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
   const lastCommandRef = React.useRef<LastCommand>({ type: CommandTypes.NoMatter });
   const getLastCommand = React.useCallback(() => lastCommandRef.current, []);
   const setLastCommand = React.useCallback((c: LastCommand) => { lastCommandRef.current = c; }, []);
+  //
+  // FOREGROUND COMMAND EXECUTION uses a live ref, not React render useState, because another event
+  // can arrive during a file write await, after a picker closes, or before React has rendered a
+  // dialog.  Ordinary user commands set this via runCommand to ensure only one runs at a time,
+  // without queuing event handlers.
+  //
+  // Other entry points into app code below:
+  //   AUTO SAVE -- interval, inactivity and pagehide handlers call startAutoSave, which skips
+  //   if this flag is set or another autosave is pending.  Ordinary commands may start while an
+  //   autosave is pending, but wait for its write before accessing or deleting recovery files.
+  //   OS FILE ACTIVATION -- Electron's onOpenFile callback retains one subsequent path, and a
+  //   useEffect below invokes runCommand when the app is ready for another command.
+  //   STARTUP -- initially reserve the flag for the startup layout effect, which sets up the
+  //   default game, obtains launch intent from Electron, garbage collects old autosaves, and
+  //   opens the launch file or checks for unnamed recovery as part of default initialization.
+  //   ELECTRON APP CLOSE -- onAppCloseRequest runs the entire close command under runCommand.
+  //   Ignore close if a foreground command is executing.  Once admitted, await any pending
+  //   autosave and keep the foreground reservation through all save decisions and file work.
+  const commandInProgressRef = useRef(true); // initially reserved for startup
+  const isCommandInProgress = useCallback(() => commandInProgressRef.current, []);
+  //
+  // runCommand command helper for before/after boilerplate
+  //
+  // runCommand is called by UI command event handlers -- keyboard commands, toolbar buttons, board
+  // clicks, and game tree clicks -- and by the Electron application close callback.  If another
+  // command is still executing (or an app modal dialog is displayed), ignore the new command rather
+  // than queueing it for later.  The OS file activation effect retains its pending file path if
+  // runCommand refuses to execute its lambda, and tries again after another render.
+  // Foreground commands await their dialogs, and commandInProgressRef covers them even before
+  // React renders a requested dialog.  This includes startup, OS file activation, and app close.
+  //
+  // The DOM test catches our New Game, Game Info, Help, and MessageDialog dialogs because we put
+  // those attributes on them, but it does not detect native browser or Electron file pickers, nor
+  // requested dialogs that React has not rendered yet.  It can also temporarily reject a command
+  // if React has not yet removed a completed dialog from the DOM.
+  //
+  // Functions called as part of executing a command must NOT call runCommand again.  For example,
+  // Open may prompt the user to save the current game before opening another game.  Saving,
+  // responding to dialogs, reading the new file, and installing the new game are all part of
+  // executing the Open command.  The original invocation of runCommand remains in progress
+  // throughout these operations.  Similarly, clicking Create in the New Game dialog continues
+  // executing the New Game command rather than initiating another command.
+  //
+  // Set LastCommand to NoMatter before running the new command, but not when we ignore a command.
+  // Commands that need the previous LastCommand, such as rotating through games in MRU order,
+  // fetch it before calling runCommand.  Any new LastCommand value set while executing work
+  // persists after the command finishes.
+  //
+  // All asynchronous work initiated by a command, including messages displayed by model
+  // functions, must be awaited or returned through its callers to runCommand.  A model function
+  // returning before its message is dismissed would let another command run too soon.
+  //
+  // Ordinary typing, native text editing in the comment box, and unrecognized keys do not call
+  // runCommand.  The browser handles ordinary text editing directly.
+  //
+  // When a command finishes, return focus to app-focus-root so all application keybindings work.
+  // We deliberately do not restore focus to the comment box or to whichever toolbar button
+  // initiated the command.
+  //
+  // Only the startup layout effect passes noCheck = true because startup has already reserved
+  // commandInProgressRef.  Do not use it to bypass an executing command.  The public AppGlobals
+  // and CmdDependencies types expose only the single-argument form of runCommand.
+  const runCommand = useCallback(async (work: () => void | Promise<void>,
+                                       noCheck = false): Promise<void> => {
+    // Ignore a new command if another command is executing or a modal dialog is displayed.
+    // The ref covers foreground commands including startup, OS activation, and app close, even
+    // while awaiting a native picker or before React renders a requested dialog.  Retain the DOM
+    // test as a defensive check for displayed app modals, including completed dialogs that React
+    // has not yet removed.
+    if (! noCheck &&
+        (commandInProgressRef.current ||
+         document.querySelector('[role="dialog"][aria-modal="true"]') !== null))
+      return;
+    commandInProgressRef.current = true;
+    // Testing commandInProgressRef in command handlers prevents another app command from executing,
+    // but it does not prevent the browser itself from processing ordinary input.  For example, the
+    // user could continue editing in the uncontrolled comment textarea while Save is awaiting a
+    // file write, after Save already captured the comment and generated the SGF.
+    //
+    // The browser's inert property can temporarily disable user interaction with the entire
+    // app-command-content DOM element defined in App.tsx.  This includes the board, toolbar,
+    // comment textarea, and game tree.  Code can still modify these elements, and React can
+    // still render updates to them.
+    //
+    // The app-focus-root element is a sibling of app-command-content under root, and dialogs are
+    // rendered through portals into document.body (root and modal overlay's parent).  The focus
+    // root and modal portal are not affected by setting inert on app-command-content.  Focusing
+    // app-focus-root does not allow another command to execute while this command is in progress.
+    // The keyboard dispatcher and runCommand test commandInProgressRef separately to prevent that.
+    //
+    // Synchronous commands that do not display a dialog execute to completion before the browser
+    // can dispatch another ordinary user input event, so there is no need to make the UI inert for
+    // those commands.
+    //
+    // Remember which DOM element we made inert so we can enable input again when the command
+    // finishes.  Null means we haven't disabled input for this command.
+    let protectedShell: HTMLElement | null = null;
+    // We may call protectInput more than once during a command, for example when an asynchronous
+    // command subsequently displays an informational message.  
+    const protectInput = () => {
+      if (protectedShell !== null) return; // Only disable input the first time.
+      const shell = document.getElementById("app-command-content");
+      debugAssert(shell !== null, "Command content must be mounted before accepting input.");
+      protectedShell = shell;
+      // If an element within the content has keyboard focus, move focus to the root before making
+      // the content inert.  If the comment textarea has focus, this also invokes its existing
+      // onBlur handler to capture the comment.  Do not move focus if it is already outside the
+      // content, since a dialog opened by the executing command might have focus.
+      if (shell.contains(document.activeElement))
+        focusOnRoot();
+      // Set inert directly on the DOM element so input is disabled immediately, without waiting for
+      // React to render.
+      shell.inert = true;
+    };
+    // OK, run the command ...
+    try {
+      setLastCommand({ type: CommandTypes.NoMatter });
+      // Invoke work within the original keyboard or mouse event handler context.  Browser file
+      // pickers require user activation, so do not put an await, timer, or scheduled callback
+      // before invoking work.  No other ordinary user input event can execute between invoking work
+      // and getting its return value here.
+      const result = work();
+      // If work() returns a Promise as an async function, disable background input before we await
+      // it to prevent other UI events.
+      if (result !== undefined) {
+        protectInput();
+        await result;
+      }
+    } catch (err) {
+      // Most expected errors, such as failing to read or write a file, are
+      // handled by the command implementations with more specific messages.
+      // This catches unexpected exceptions that escape those implementations.
+      console.error(err);
+      protectInput();
+      try {
+        await openMessageDialog(`Could not complete the command.\n\n${errorDetail(err)}`);
+      } catch (dialogErr) {
+        console.error(dialogErr);
+      }
+    } finally { // run command work()
+      // Re-enable background input if we disabled it while executing the command.  Typescript does
+      // not track assignments to protectedShell within protectInput.  Assert its declared type
+      // before testing whether we disabled background input.
+      const shell = protectedShell as HTMLElement | null;
+      if (shell !== null)
+        shell.inert = false;
+      // The command has finished, including its asynchronous work, dialogs, and dialog
+      // continuations.  Allow the next input event to execute its command.  Do NOT reset
+      // LastCommand here.
+      commandInProgressRef.current = false;
+      // Always return focus to the root after executing an app command so all keybindings work.  We
+      // deliberately do not restore previous focus, such as to the comment box.
+      focusOnRoot();
+      // A deferred OS activation needs another effect after this command finishes, even if the
+      // command made no React state changes (e.g., cancelling a native file picker).
+      if (pendingFileActivationRef.current !== null)
+        bumpActivationVersion(v => v + 1);
+    }
+  }, [openMessageDialog, setLastCommand]);
   // Keep the top-level opener function in sync with what App.tsx provided.  Makes dialog opener
   // available to browserMessageOrQuery, which chooses bootstrap, old, native message/confirm, or it
   // chooses openMessageDialog(msg).  Can't substitute game.message.confirm for openMessageDialog 
@@ -289,17 +472,18 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
   //
   // One place to kick off the New (cmd) Game flow (pre-check dirty, ask UI to open modal)
   const startNewGameFlow = useCallback(async () => {
-    setLastCommand({ type: CommandTypes.NoMatter });
-    await checkDirtySave(gameRef.current, fileBridge, appStorageBridge,
+    // Return the New Game dialog's promise from the dirty prompt continuation.  Opening the form
+    // isn't completion; creating a game or cancelling the form is what finishes this command.
+    await checkDirtySave(gameRef.current, fileBridge, appStorageBridge, getPendingAutoSave,
                          getDefaultGame, setDefaultGame, false, // don't delete autosave if no save
-                         openMessageDialog!, () => { openNewGameDialog(); });
-  }, [fileBridge, openNewGameDialog, setLastCommand,appStorageBridge]);
+                         openMessageDialog, openNewGameDialog);
+  }, [fileBridge, openNewGameDialog, openMessageDialog, appStorageBridge, getPendingAutoSave]);
   //
   // Electron file activation (by absolute path).  Same dirty-check flow as Open Cmd, but skips file
   // picking.
   const openFileFromActivationPath = useCallback(async (filePath: string) => {
-    fileActivationHappenedRef.current = true;
-    setLastCommand({ type: CommandTypes.NoMatter });
+    // Invoked under runCommand, just like the toolbar Open command, not directly from IPC.
+    gameRef.current.exitEditMode();
     // Continuation to pass to checkDirtySave to maintain user activation (which doesn't matter here)
     const doOpenContinuation = async () => {
       const games: Game[] = getGames();
@@ -309,7 +493,7 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
                       getDefaultGame, setDefaultGame);
       } else {
         await doOpenGetFileGame(filePath, filePath, "", fileBridge, gameRef, appStorageBridge,
-                                openMessageDialog!,
+                                getPendingAutoSave, openMessageDialog!,
                                 { setGame, getGames, setGames, getDefaultGame, setDefaultGame });
         bumpVersion();
         bumpTreeLayoutVersion();
@@ -317,93 +501,116 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
       focusOnRoot();
     };
     // Maybe save current dirty game, continue to open file game
-    await checkDirtySave(gameRef.current, fileBridge, appStorageBridge,
+    await checkDirtySave(gameRef.current, fileBridge, appStorageBridge, getPendingAutoSave,
                          getDefaultGame, setDefaultGame, false, // don't delete autosave if no save
                          openMessageDialog!, doOpenContinuation);
-  }, [setLastCommand, getGames, setGames, setGame, fileBridge, appStorageBridge,
+  }, [getGames, setGames, setGame, fileBridge, appStorageBridge, getPendingAutoSave,
       openMessageDialog,
       getDefaultGame, setDefaultGame, bumpVersion, bumpTreeLayoutVersion]);
   //
-  // Wire Electron main-process file activation into the renderer.  Returns the unsubscribe or
-  // delete function returned from onOpenFile.
+  // Unlike a keyboard command, an OS file-open activation can be deferred because the file path is
+  // already supplied and no browser user activation is needed.  This effect executes after every
+  // committed render of GameProvider.  If runCommand refuses to execute the command, the lambda
+  // never runs and the pending file path remains non-null.  runCommand requests another render on
+  // completion if a path is pending.  A dialog close also causes a render if React had not yet
+  // removed the preceding modal.  Keep the path bound during activation work to ignore additional
+  // OS file-open requests.  If React renders again while opening the file (e.g., displaying a save
+  // confirmation dialog), runCommand's foreground command flag prevents executing our lambda again
+  // when this useEffect runs again.
   useEffect(() => {
-    if (! window.electron?.onOpenFile) return;
-    const off = window.electron.onOpenFile((p) => { void openFileFromActivationPath(p); });
-    return off;
-  }, [openFileFromActivationPath]);
-  // Electron close app prompt to save support: let main ask whether current game is dirty and
-  // request to save before closing.
-  useEffect(() => {
-    if (! window.electron?.isElectron) return;
-    const electronAny = window.electron as typeof window.electron & {
-      queryCloseState?: () => Promise<{ isDirty: boolean, filename: string | null }>;
-      saveBeforeClose?: () => Promise<boolean>;
-    };
-    // no-op guard; handlers are installed by preload/main invoke path
-    void electronAny;
-  }, []);
+    const path = pendingFileActivationRef.current;
+    if (path === null) return;
+    void runCommand(async () => {
+      try {
+        await openFileFromActivationPath(path);
+      } finally {
+        pendingFileActivationRef.current = null;
+      }
+    });
+  });
   //
-  // SETUP INITIAL STATE FOR GAME -- this runs once after initial render due to useEffect.
-  // useEffect's run after the DOM has rendered.  useState runs first, when GameProvider runs.
-  useEffect(() => {
-    if (getGames().length === 0 ) {//&& defaultGame === null) {
+  // STARTUP -- set up the default game and reserve the UI until initialization finishes.
+  // A layout effect runs after React mounts the DOM but before the browser paints it.  Make
+  // the content inert here so the user cannot type into the comment textarea before startup
+  // starts.  runCommand will remember this same element and clear inert on completion.
+  useLayoutEffect(() => {
+    const shell = document.getElementById("app-command-content");
+    debugAssert(shell !== null, "Command content must be mounted for startup.");
+    shell.inert = true;
+    if (getGames().length === 0 ) {
       const g = gameRef.current;
-      // ensure model-to-UI notifications are wired, executes after render, g is default game from above
-      //g.onChange = bumpVersion;   done in setgame()
       setGames([g]);
       setGame(g);
       setDefaultGame(g); 
     }
-    // run once on mount; guard prevents re-entry
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  //
-  // GC accumulated auto save files
-  useEffect(() => {
-    void gcOldAutoSaves(appStorageBridge);
-    // no cleanup needed
-  }, [appStorageBridge]);
-  //
-  // CHECK AUTO SAVE FOR DEFAULT BOARD
-  // todo revisit this after adding file launch, don't bother with this if file launching, just delete auto save
-  useEffect(() => {
-    // useEffect mechanism hack.  The effect cleanup lambda returnd sets this to true if anything
-    // intervened during one of the await's, or if React simply aborted the render and started over.
+    // Register for subsequent OS file opens before telling main we are ready.  The callback
+    // only accesses a ref and a stable React setter.  Main retains a path until we initialize
+    // file activation, and preload just relays its app:open-file notifications.
+    const off = window.electron?.onOpenFile((path) => {
+      if (pendingFileActivationRef.current !== null) return;
+      pendingFileActivationRef.current = path;
+      bumpActivationVersion(v => v + 1);
+    });
+    // Each setup has its own cancelled binding, set by the cleanup lambda below.  StrictMode
+    // runs setup, cleanup, then setup again in development before our startup microtasks run.
+    // Only the surviving setup may consume the initial launch path from main.  Actual effect
+    // teardown also stops unnamed recovery at the cancellation checks after its awaits.
     let cancelled = false;
-    // IIFE—an Immediately Invoked Function Expression to enable await's but the entire thing runs
-    // synchronously with the code around it.
-    (async () => { 
+
+    const initializeApp = async () => {
+      // Main knows whether an SGF file launched the application before creating the window.
+      // The IPC response transfers that path once (null means default initialization) and
+      // tells main our subsequent file-open callback is installed.  Browser startup has no IPC.
+      const startupFilePath = window.electron !== undefined
+        ? await window.electron.initStartupFileActivation()
+        : null;
+      if (cancelled) return;
+
+      // GC must settle before inspecting either named or unnamed recovery files.  The startup
+      // command excludes foreground commands and autosave writers throughout initialization.
+      await gcOldAutoSaves(appStorageBridge);
+      if (cancelled) return;
+
+      // A launch file replaces the unused default board using the ordinary file-open logic,
+      // including recovery for that named SGF.  Preserve any unnamed autosave (subject to GC).
+      // On failure, report the error and leave the current default board, without offering
+      // unnamed recovery.  A subsequent activation waits for startup rather than aborting it.
+      if (startupFilePath !== null)
+        await openFileFromActivationPath(startupFilePath);
+      else
+        await maybeRecoverUnnamedAutoSave();
+    };
+
+    // Default initialization includes checking for work left on an unnamed board.  Once we
+    // offer recovery, honor the user's decision even if a subsequent file activation arrives.
+    const maybeRecoverUnnamedAutoSave = async () => {
       try {
-        // If we're here due to file activation, ignore any unnamed autosave.
-        if (fileActivationHappenedRef.current) return;
         // If the user noodled on the defaut board, maybe they want to get that back.
         const unnamedExists = await appStorageBridge.exists(UNNAMED_AUTOSAVE);
-        if (! unnamedExists) return;
+        if (! unnamedExists || cancelled) return;
         const autoSaveTime = await appStorageBridge.timestamp(UNNAMED_AUTOSAVE);
+        if (cancelled) return;
         if (autoSaveTime !== null &&
             Date.now() - autoSaveTime > UNNAMED_AUTOSAVE_TIMEOUT_HOURS * 60 * 60 * 1000) {
           const warning = await tryDeleteAutoSave(appStorageBridge, UNNAMED_AUTOSAVE);
-          if (warning !== null) await openMessageDialog(warning);
+          if (warning !== null && ! cancelled)
+            await openMessageDialog(warning);
           return;
         }
-        if (cancelled || fileActivationHappenedRef.current) return;
         const useAutoSave = await openMessageDialog("Found an unnamed auto saved game.",
                                                     { title: "Open unnamed autosave ?",
                                                       primary: "Open autosave",
                                                       secondary: "Start empty board" } );
-        // Check if something intervened and aborted UI render or useEffect execution.  This is set
-        // in the returned cleanup lambda below.
+        // Effect teardown is the only cancellation condition, not another file-open request.
         if (cancelled) return;
-        // check abort flag on emore time due to await's above, maybe user activated a file quickly
-        if (fileActivationHappenedRef.current) return;
         if (useAutoSave) {
           const data = await appStorageBridge.readText(UNNAMED_AUTOSAVE);
-          if (cancelled || fileActivationHappenedRef.current) return;
+          if (cancelled) return;
           if (data === null) throw new Error("Could not read the unnamed autosave.");
           const g = await parseAndCreateGame(null, "", fileBridge, data);
-          // Parsing and initialization leave the new game detached.  Recheck startup cancellation
-          // or file activation before publishing the recovered game.
-          if (cancelled || fileActivationHappenedRef.current) return;
+          // Parsing and initialization leave the new game detached.  Recheck effect cancellation
+          // before registering it in the games list and making it current.
+          if (cancelled) return;
           // Treat as unsaved content with no file association (the constructor's initial state).
           g.isDirty = true;
           addOrGotoGame({g}, gameRef.current, getGames(), setGame, setGames,
@@ -411,14 +618,25 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
           // Keep the recovery file until the recovered game is saved or deliberately discarded.
         } else {
           const warning = await tryDeleteAutoSave(appStorageBridge, UNNAMED_AUTOSAVE);
-          if (warning !== null) await openMessageDialog(warning);
+          if (warning !== null && ! cancelled)
+            await openMessageDialog(warning);
         }
       } catch (err) {
         // Do not delete the recovery file when reading or creating the game failed.
-        await openMessageDialog(`Could not recover the unnamed autosave.\nThe recovery file has not been deleted.\n\n${errorDetail(err)}`);
+        if (! cancelled)
+          await openMessageDialog(`Could not recover the unnamed autosave.\nThe recovery file has not been deleted.\n\n${errorDetail(err)}`);
       }
-    })(); // IIFE async invocation
-    return () => { cancelled = true; }; // signal the above code something aborted render / execution
+    };
+    // Startup owns the flag from its initial value.  Queue a microtask so React can finish the
+    // StrictMode setup/cleanup/setup cycle before we consume the initial launch path.  This is
+    // not a delay intended to give incoming IPC messages an opportunity to execute.
+    queueMicrotask(() => {
+      if (! cancelled) void runCommand(initializeApp, true);
+    });
+    return () => {
+      cancelled = true;
+      off?.();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   //
@@ -430,28 +648,51 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
   const lastSaveAtRef = useRef<number>(Date.now());
   // timer ID for the inactive timer that's reset on every model change
   const idleTidRef    = useRef<number | null>(null);
+
+  // Skip quietly if a foreground command or an earlier autosave is in progress.  Do not
+  // acquire the foreground flag or move focus: ordinary edits may continue during the write.
+  // maybeAutoSave captures the current game's comment and SGF before its first write await.
+  // Javascript calls it immediately and returns its Promise before another event can run.
+  // Store the Promise through settlement, including updating the last successful save time.
+  // A skipped/failed/clean-game attempt does not advance that time.
+  const startAutoSave = useCallback((reportWarning?: (warning: string | null) => void) => {
+    if (commandInProgressRef.current || pendingAutoSaveRef.current !== null) return null;
+    const pending = maybeAutoSave(gameRef.current, appStorageBridge, reportWarning)
+      .then(saved => {
+        if (saved) lastSaveAtRef.current = Date.now();
+        return saved;
+      }).catch(err => {
+        // maybeAutoSave reports expected failures.  Do not propagate an unexpected rejection
+        // to a foreground operation waiting for recovery-file ordering.
+        console.error(err);
+        return false;
+      }).finally(() => { pendingAutoSaveRef.current = null; });
+    pendingAutoSaveRef.current = pending;
+    return pending;
+  }, [appStorageBridge]);
   // INTERVAL TIMER -- If user actively editing for "long time" then auto save
   useEffect(() => { if (autosavedbgstop) return;
-    const id = window.setInterval(async () => {
+    const id = window.setInterval(() => {
       // todo hmmmm, never walk games list for unsaved games, just do current
+      const pending = startAutoSave(setAutoSaveWarning);
+      if (pending === null) return; // skipped; leave the inactivity timer alone
       // cancel inactivity timer because we're saving now, it will start again on next model change
-      if (idleTidRef.current !== null) { 
-        window.clearTimeout(idleTidRef.current); 
+      if (idleTidRef.current !== null) {
+        window.clearTimeout(idleTidRef.current);
         idleTidRef.current = null; }
-      if (await maybeAutoSave(gameRef.current, appStorageBridge, setAutoSaveWarning))
-        lastSaveAtRef.current = Date.now(); // tells inactivity timer we just saved
     }, AUTOSAVE_INTERVAL);
     return () => window.clearInterval(id);
-  }, [appStorageBridge]); // mount/unmount only
+  }, [startAutoSave]); // mount/unmount only
   // INACTIVE TIMER -- if user inactive for a few seconds, save their last edits.
   useEffect(() => { if (autosavedbgstop) return;
     if (idleTidRef.current != null) clearTimeout(idleTidRef.current);
-    idleTidRef.current = window.setTimeout(async () => {
-      // conservative check to avoid timer jitter, event loop lag, etc., and saving simultaneously
-      if (Date.now() - (lastSaveAtRef.current ?? 0) < 1_000) return;
-      if (await maybeAutoSave(gameRef.current, appStorageBridge, setAutoSaveWarning))
-        lastSaveAtRef.current = Date.now();
+    idleTidRef.current = window.setTimeout(() => {
+      // This timer has fired.  Clear its ID BEFORE starting async work; a model change may
+      // schedule a new timer during the write, and this callback must not erase the new ID.
       idleTidRef.current = null;
+      // conservative check to avoid timer jitter, event loop lag, etc.
+      if (Date.now() - (lastSaveAtRef.current ?? 0) < 1_000) return;
+      void startAutoSave(setAutoSaveWarning);
     }, AUTOSAVE_INACTIVITY_INTERVAL);
     return () => {
       if (idleTidRef.current != null) {
@@ -459,13 +700,13 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
         idleTidRef.current = null;
       }
     }
-  }, [version, appStorageBridge]); // reset on each model change (version)
+  }, [version, startAutoSave]); // reset on each model change (version)
   // BROWSER SHUTDOWN -- save on possible browser shutdown
   useEffect(() => {
     const finalAutoSave = () => {
       if (window.electron?.isElectron) return; // Electon has final saving, this is browswer only
       // void fire-and-forget, browsers may ignore long async work here.
-      void maybeAutoSave(gameRef.current, appStorageBridge);
+      void startAutoSave(); // skip if foreground/another autosave is pending
     };
     window.addEventListener("pagehide", finalAutoSave);
     // Docs say onVisibility is simply alt-tab, c-tab, etc.  App is still running.
@@ -477,98 +718,74 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
       //window.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", finalAutoSave);
     };
-  }, [gameRef, appStorageBridge]);
-  // ELECTRON SHUTDOWN -- save on possible electron shutdown
+  }, [startAutoSave]);
+  // ELECTRON APP CLOSE -- main requests one foreground command, not separate dirty-state, save,
+  // and discard callbacks.  The command owns all confirmation dialogs and file work.  Return
+  // false if runCommand refuses to execute the lambda, or the command is cancelled or fails.
   useEffect(() => {
-    if (! window.electron?.onFinalSaveRequest) return;
-    // When main.ts asks, do an autosave and then signal done
-    // NOTE: onFinalSaveRequest is DEAD.  The main.ts proc never fires this now in lieu of
-    // app:query-close-state, app:save-before-close, and app:discard-autosave-before-close.
-    const off = window.electron.onFinalSaveRequest(
-      async () => {await maybeAutoSave(gameRef.current, appStorageBridge); });
-    return off; // clean up if effect runs again
-  }, [gameRef, appStorageBridge]);
-  // Register renderer side callbacks so that main Electron process can query dirty/filename state
-  // and request saving.
-  useEffect(() => {
-    if (! window.electron?.setCloseStateHandler ||
-        ! window.electron?.setSaveBeforeCloseHandler ||
-        ! window.electron?.setDiscardAutosaveBeforeCloseHandler) return;
-    // Register a callback and get back the cleanup function for this effect.
-    const removeCloseStateHandler = window.electron.setCloseStateHandler(() => {
-      const curGame = gameRef.current;
-      curGame.saveCurrentComment();
-      const dirtyFilenames = getDirtyGamesForAppClose(getGames()).map((g) => exhaustiveGameBasename(g));
-      return {
-        dirtyCount: dirtyFilenames.length,
-        dirtyFilenames: dirtyFilenames,
-      };
-    });
-    // Main asks renderer to save dirty games before close.  Renderer owns Game state, save logic,
-    // save ordering, and autosave cleanup.  Main only decides whether it should ask for saving.
-    const removeSaveForCloseHandler = window.electron.setSaveBeforeCloseHandler(async () => {
-      try {
-        gameRef.current.saveCurrentComment();
-        const dirtyGames = getDirtyGamesForAppClose(getGames());
-        for (const g of dirtyGames) {
-          const ok = await saveGameBeforeClose(g, fileBridge, appStorageBridge,
-                                               getDefaultGame, setDefaultGame);
-          if (! ok) return false;
+    const electron = window.electron;
+    if (electron === undefined) return;
+    return electron.onAppCloseRequest(async () => {
+      let approved = false;
+      await runCommand(async () => {
+        try {
+          approved = await doAppCloseCmd(gameRef.current, getGames(), fileBridge, appStorageBridge,
+                                         getPendingAutoSave, getDefaultGame, setDefaultGame,
+                                         electron.confirmAppClose);
+          // A successful close takes precedence over a previously deferred file activation.
+          // If close is cancelled, leave the path bound so runCommand can schedule its retry.
+          if (approved) pendingFileActivationRef.current = null;
+        } finally {
+          bumpVersion();
         }
-        return true;
-      } catch (err) {
-        console.error(err);
-        void openMessageDialog(`Could not save games before closing.\n\n${errorDetail(err)}`).catch(console.error);
-        return false;
-      } finally {
-        bumpVersion();
-      }
-    });
-    // Main uses this path after "Don't Save" or when there are no dirty games.  Only discard
-    // dirty games' autosaves; a clean default game could share its name with a failed recovery
-    // that we intentionally preserved.  Successful explicit saves already attempt cleanup.
-    const removeDiscardAutosaveBeforeCloseHandler =
-      window.electron.setDiscardAutosaveBeforeCloseHandler(async () => {
-        const curGame = gameRef.current;
-        curGame.saveCurrentComment();
-        const games = getGames();
-        for (const g of games) {
-          if (g.isDirty)
-            await tryDeleteAutoSave(appStorageBridge, getAutoSaveName(g.filebase));
-        }
-        return true;
       });
-    // Return cleanup function for React to remove things when it needs to clean up
-    return () => {
-      removeCloseStateHandler();
-      removeSaveForCloseHandler();
-      removeDiscardAutosaveBeforeCloseHandler();
-    };
+      // runCommand has restored normal input before we reply to main.  We deliberately accept
+      // that short handoff interval rather than adding a separate close reservation.
+      return approved;
+    });
   }, [gameRef, fileBridge, appStorageBridge, getGames, getDefaultGame, setDefaultGame, bumpVersion,
-      openMessageDialog]);
+      getPendingAutoSave, runCommand]);
   //
   // CMDDEPENDENCIES -- One object to pass to top-level commands that updates if dependencies change.
   // React takes functions anywhere it takes a value and invokes it to get the value if types match.
   const deps = useMemo<CmdDependencies>(
       () => ({gameRef, bumpVersion, bumpTreeLayoutVersion: bumpTreeLayoutVersion, 
               bumpTreeHighlightVersion: bumpTreeHighlightVersion,
-              commonKeyBindingsHijacked, fileBridge, appStorageBridge, 
+              commonKeyBindingsHijacked, fileBridge, appStorageBridge, getPendingAutoSave,
               getGames, setGames, setGame, getDefaultGame,
               setDefaultGame,
-              getLastCommand, setLastCommand, startNewGameFlow,
-              showHelp: () => { openHelpDialog(); },
-              showGameInfo: () => { openGameInfoDialog(); },
+              getLastCommand, setLastCommand, isCommandInProgress, runCommand, startNewGameFlow,
+              showHelp: openHelpDialog,
+              showGameInfo: openGameInfoDialog,
               showMessage: openMessageDialog,
              }), 
              [gameRef, bumpVersion, bumpTreeLayoutVersion, bumpTreeHighlightVersion,
-              fileBridge, appStorageBridge, commonKeyBindingsHijacked,
+              fileBridge, appStorageBridge, getPendingAutoSave, commonKeyBindingsHijacked,
+              runCommand, isCommandInProgress,
               startNewGameFlow, openHelpDialog, openGameInfoDialog, openMessageDialog]);
   //
-  // COMMANDS that UI components can call to thunk into actual handlers
-  const openSgf   = useCallback(() => doOpenButtonCmd(deps),   [deps]);
-  const saveSgf   = useCallback(() => doWriteGameCmd(deps),   [deps]);
-  const saveSgfAs = useCallback(() => saveAsCommand(deps), [deps]);
-  const newGame   = useCallback(() => deps.startNewGameFlow(), [deps]);
+  // COMMANDS that UI components can call to thunk into actual handlers.  These callbacks exit edit
+  // mode rather than having the toolbar button handlers do so.  Exiting edit mode changes the game
+  // model, so we must first let runCommand check whether another command is in progress.  The
+  // keyboard dispatcher invokes the same underlying command functions inside its own calls to
+  // runCommand.  It does not call these callbacks since that would invoke runCommand twice for the
+  // same command.
+  const openSgf = useCallback(() => runCommand(() => {
+    gameRef.current.exitEditMode();
+    return doOpenButtonCmd(deps);
+  }), [deps, runCommand]);
+  const saveSgf = useCallback(() => runCommand(() => {
+    gameRef.current.exitEditMode();
+    return doWriteGameCmd(deps);
+  }), [deps, runCommand]);
+  const saveSgfAs = useCallback(() => runCommand(() => {
+    gameRef.current.exitEditMode();
+    return saveAsCommand(deps);
+  }), [deps, runCommand]);
+  const newGame = useCallback(() => runCommand(() => {
+    gameRef.current.exitEditMode();
+    return startNewGameFlow();
+  }), [startNewGameFlow, runCommand]);
   // Need to await handler that is calling bumpVersion, otherwise UI updates before model is done.
   const onKey     = useCallback( 
     // listeners and event systems don't await handlers, so don't async the lambda and await
@@ -599,16 +816,23 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
             version, bumpVersion, autoSaveWarning,
             treeLayoutVersion, bumpTreeLayoutVersion, treeHighlightVersion, bumpTreeHighlightVersion,
             setTreeRemapper,
-            showHelp: () => { openHelpDialog(); }, showGameInfo: () => { openGameInfoDialog(); },
+            showHelp: () => runCommand(() => {
+              gameRef.current.exitEditMode();
+              return openHelpDialog();
+            }),
+            showGameInfo: () => runCommand(() => {
+              gameRef.current.exitEditMode();
+              return gameInfoCmd(gameRef.current, openGameInfoDialog);
+            }),
             // Cmd handlers used CmdDependencies.showMessage and didn't need this wired up for
             // UI code, but after making it non-optional, we needed to supply it.
             showMessage: openMessageDialog,
-            openSgf, saveSgf, saveSgfAs, newGame,
+            openSgf, saveSgf, saveSgfAs, newGame, runCommand,
             getLastCommand, setLastCommand,}),
-    [version, bumpVersion, autoSaveWarning, getComment, setComment, openSgf, saveSgf, saveSgfAs, setGames, getGame,
-     setGame, treeLayoutVersion, bumpTreeLayoutVersion, treeHighlightVersion, 
+    [version, bumpVersion, autoSaveWarning, getComment, setComment, openSgf, saveSgf, saveSgfAs, newGame,
+     setGames, getGame, setGame, treeLayoutVersion, bumpTreeLayoutVersion, treeHighlightVersion,
      bumpTreeHighlightVersion, setTreeRemapper, openHelpDialog, openGameInfoDialog, 
-     openMessageDialog]
+     openMessageDialog, runCommand]
   );
   // Instead of the following line that requires this file be a .tsx file, I could have used this
   // commented out code:
@@ -638,20 +862,32 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
 //   });
 // }
 
-/// handleKeyPressed shouldn't be async and await callees because we need the preventDefault and
-/// stopPropagation to run immediately and have effect.  Also, keydown can repeat while awaiting
-/// and have adverse effects.
+/// handleKeyPressed recognizes keys before calling runCommand, leaving ordinary text editing and
+/// unhandled keys alone.  Prevent default browser actions BEFORE awaiting command work.  The event
+/// system ignores our promise, but runCommand must await the work and any owned dialogs.
 ///
 async function handleKeyPressed (deps: CmdDependencies, e: KeyboardEvent) {
   // console.log(`saw key:, ${ e.key}, code: e.code, ctrl: ${e.ctrlKey}, meta: ${e.metaKey}, 
   //                          shift: ${e.shiftKey}, target: ${e.target }}`);
   // NOTE: order matters unless testing the state of every modifier.  If not, then test for keys
   // with more modifiers constraints first.
-  // If a modal dialog is open, ignore global key bindings completely.
-  // if (document.body.dataset.modalOpen === "true") return; has timing issue if in comment box and
-  // type c-n and prompts to save, React state has bogus modalOpen === true lingering state
-  if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) return;
-  // Need game in various places
+  //
+  // Let the current modal handle its keys (including editing, Enter, Escape and Tab).  While
+  // waiting for a picker or a file write there may be no modal, and focus can be on the root
+  // outside the inert shell.  Suppress background keys there rather than invoking browser defaults
+  // (see e.preventDefault and e.stopPropagation).
+  const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+  if (dialogs.length !== 0) {
+    const dialog = dialogs[dialogs.length - 1];
+    if ((e.target instanceof Node && dialog.contains(e.target)) ||
+        e.key === "Escape" || e.key === "Tab") return;
+  }
+  if (deps.isCommandInProgress() || dialogs.length !== 0) {
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
+  // Need game in various places.  No suspension between this live read and command admission.
   const curgame = deps.gameRef.current;
   // Collect some modifiers and letter we repeatedly look at
   const lower = e.key.toLowerCase();
@@ -671,135 +907,129 @@ async function handleKeyPressed (deps: CmdDependencies, e: KeyboardEvent) {
   // ESC: alway move focus to root so all keybindings work.
   if (lower === "escape" || e.code === "Escape") {
     e.preventDefault();
-    deps.setLastCommand( {type: CommandTypes.NoMatter }); // Doesn't change  if repeatedly invoked
-    // Move focus to a safe, focusable container so arrows work immediately
-    focusOnRoot();
-    // Don't exit edit move mode because esc useful to exit comment box, don't need more convenience
-    return;
+    // Move focus to a safe, focusable container so arrows work immediately.
+    // Don't exit edit move mode because esc useful to exit comment box, don't need more convenience.
+    return deps.runCommand(focusOnRoot);
   // SAVE AS 
   } else if (browser && control && alt && e.code === "KeyS" || //lower === "s") ||
              ! browser && control && shift && e.code === "KeyS") {
-    deps.setLastCommand( {type: CommandTypes.NoMatter }); // Doesn't change  if repeatedly invoked
     e.preventDefault();
     e.stopPropagation();
     (e as any).stopImmediatePropagation?.(); // stop any addins from granning keys
-    curgame.exitEditMode();
-    void saveAsCommand(deps);
-    return;
+    return deps.runCommand(() => {
+      curgame.exitEditMode();
+      return saveAsCommand(deps);
+    });
   // SAVE FILE
   } else if (control && ! shift && e.code === "KeyS") { //lower === "s"
-    deps.setLastCommand( {type: CommandTypes.NoMatter }); // Doesn't change  if repeatedly invoked
     e.preventDefault();
-    curgame.exitEditMode();
-    void doWriteGameCmd(deps);
-    return;
+    return deps.runCommand(() => {
+      curgame.exitEditMode();
+      return doWriteGameCmd(deps);
+    });
   // WRITE FLIPPED
   } else if (control && shift && alt && e.code === "KeyF") {
-    deps.setLastCommand( {type: CommandTypes.NoMatter }); // Doesn't change  if repeatedly invoked
     e.preventDefault();
-    curgame.exitEditMode();
-    void doWriteGameCmd(deps, true); // true = flipped
+    return deps.runCommand(() => {
+      curgame.exitEditMode();
+      return doWriteGameCmd(deps, true); // true = flipped
+    });
   // OPEN FILE
   } else if (control && ! e.shiftKey && lower === "o") {
-    deps.setLastCommand( {type: CommandTypes.NoMatter }); // Doesn't change  if repeatedly invoked
     e.preventDefault();
     e.stopPropagation();
-    curgame.exitEditMode();
-    void doOpenButtonCmd(deps); // do not await inside keydown
-    return;
+    return deps.runCommand(() => {
+      curgame.exitEditMode();
+      return doOpenButtonCmd(deps);
+    });
   // GAME INFO
   } else if ( control && lower === "i") {
-    deps.setLastCommand( {type: CommandTypes.NoMatter }); // Doesn't change  if repeatedly invoked
     e.preventDefault();
     e.stopPropagation();
-    curgame.exitEditMode();
-    gameInfoCmd(curgame, deps.showGameInfo!);
-    return;
+    return deps.runCommand(() => {
+      curgame.exitEditMode();
+      return gameInfoCmd(curgame, deps.showGameInfo);
+    });
   // NEW GAME -- browsers refuse to stop c-n for "new window" – use Alt+N for New Game.
   } else if ((browser && ! e.ctrlKey && ! e.shiftKey && ! e.metaKey && e.altKey && lower === "n") ||
              (! browser && control && lower === "n")) {
-    //deps.setLastCommand( {type: CommandTypes.NoMatter });
     e.preventDefault();
     e.stopPropagation();
-    curgame.exitEditMode();
-    // startNewGameFlow sets last command type to NoMatter.
-    void deps.startNewGameFlow(); // void explicitly ignores result
-    return;
+    return deps.runCommand(() => {
+      curgame.exitEditMode();
+      return deps.startNewGameFlow();
+    });
   // ROTATE GAMES MRU
   } else if (! e.ctrlKey && e.shiftKey && ! e.altKey && lower === "w") {
     e.preventDefault();
     //e.stopPropagation(); Can't stop chrome from taking c-w, so using s-w
-    curgame.exitEditMode();
-    gotoNextGameCmd(deps,deps.getLastCommand()); // sets last command type
-    return;
+    // Fetch LastCommand before runCommand resets it.  gotoNextGameCmd installs the new cookie.
+    const last = deps.getLastCommand();
+    return deps.runCommand(() => {
+      curgame.exitEditMode();
+      return gotoNextGameCmd(deps, last);
+    });
   // F1: HELP
   } else if (! control && ! shift && ! alt && (e.code === "F1" || lower === "f1")) {
-    deps.setLastCommand({ type: CommandTypes.NoMatter });
     e.preventDefault();
     e.stopPropagation();
-    curgame.exitEditMode();
-    deps.showHelp();
-    return;
+    return deps.runCommand(() => {
+      curgame.exitEditMode();
+      return deps.showHelp();
+    });
   // F2: TOGGLE EDIT MODE (shift+F2 exits)
   } else if (! control && ! alt && (e.code === "F2" || lower === "f2")) {
-    deps.setLastCommand({ type: CommandTypes.NoMatter });
     e.preventDefault();
     e.stopPropagation();
-    if (shift) curgame.exitEditMode();
-    else curgame.toggleEditMode();
-    return;
+    return deps.runCommand(() => {
+      if (shift) curgame.exitEditMode();
+      else curgame.toggleEditMode();
+    });
   // c-F4: CLOSE GAME
   } else if ((control && (e.code === "F4" || lower === "f4")) ||
              (browser && control && alt && (e.code === "F4" || lower === "f4"))) {
-    //deps.setLastCommand({ type: CommandTypes.NoMatter }); set in closeGameCmd
     e.preventDefault();
     e.stopPropagation();
-    curgame.exitEditMode();
-    await closeGameCmd(curgame, deps);
-    return;
+    return deps.runCommand(() => {
+      curgame.exitEditMode();
+      return closeGameCmd(curgame, deps);
+    });
   // PASS MOVE
   } else if (control && lower === "p") {
     e.preventDefault(); // prevent c-p from invoking printing.
-    const m = await curgame.makeMove(Board.NoIndex, Board.NoIndex);
-    if (m !== null) {
-      deps.bumpVersion();
-      deps.bumpTreeLayoutVersion();
-      deps.bumpTreeHighlightVersion();
-    }
-    return;
+    return deps.runCommand(async () => {
+      const m = await curgame.makeMove(Board.NoIndex, Board.NoIndex);
+      if (m !== null) {
+        deps.bumpVersion();
+        deps.bumpTreeLayoutVersion();
+        deps.bumpTreeHighlightVersion();
+      }
+    });
   // Common editing command -- delete entire comment.
   } else if (e.code === "KeyK" && control) {
-    deps.setLastCommand({ type: CommandTypes.NoMatter });
     e.preventDefault();
     e.stopPropagation();
-    await updateCurrentComment("", curgame);
-    // document.getElementById("app-focus-root")?.focus();
-    return;
+    // This also works in the comment textarea, but runCommand returns focus to the root.
+    return deps.runCommand(() => updateCurrentComment("", curgame));
   // Common editing command -- delete line 1 or 2 or .. 5.
   }
   else if (control && ! shift && e.key >= "1" && e.key <= "5") {
-    deps.setLastCommand({ type: CommandTypes.NoMatter });
     e.preventDefault();
     e.stopPropagation();
     const num = Number(e.key); // "Digit3" -> 3
-    await deleteCommentLine(num, curgame);
-    return;
+    return deps.runCommand(() => deleteCommentLine(num, curgame));
   // Common editing command -- replace the current moves indexes in the comment with "this"
   }
     else if (control && !shift && !alt && e.code === "KeyT") {
-    deps.setLastCommand({ type: CommandTypes.NoMatter });
     e.preventDefault();
     e.stopPropagation();
-    await replaceIndexedMoveRef(curgame, deps);
-    return;
+    return deps.runCommand(() => replaceIndexedMoveRef(curgame, deps));
   // Common editing command -- replace adornment indexed refs with "marked stone"
   }
     else if (control && alt && e.code === "KeyM")  {
-    deps.setLastCommand({ type: CommandTypes.NoMatter });
     e.preventDefault();
     e.stopPropagation();
-    await replaceIndexedMarkedRef(curgame);
-    return;
+    return deps.runCommand(() => replaceIndexedMarkedRef(curgame));
   }
   //
   // ********** The following depend on what other UI has focus ... **********
@@ -810,140 +1040,144 @@ async function handleKeyPressed (deps: CmdDependencies, e: KeyboardEvent) {
   }
   // Unwinding moves
   if (lower === "arrowleft" && curgame.canUnwindMove()) {
-    curgame.exitEditMode();
-    if (control) {
-      e.preventDefault(); // prevent browser handling
-      // setup for loop so do not stop on current move if it has branches
-      let move = curgame.unwindMove();
-      let curmove = curgame.currentMove;
-      // find previous move with branches
-      while (curmove !== null && curmove.branches === null) {
-        move = curgame.unwindMove();
-        curmove = move.previous;
+    e.preventDefault(); // prevent browser handling
+    return deps.runCommand(() => {
+      curgame.exitEditMode();
+      if (control) {
+        // setup for loop so do not stop on current move if it has branches
+        let move = curgame.unwindMove();
+        let curmove = curgame.currentMove;
+        // find previous move with branches
+        while (curmove !== null && curmove.branches === null) {
+          move = curgame.unwindMove();
+          curmove = move.previous;
+        }
+        //focusOnRoot(); see if I need this as ubiquitously as in dontnet.
+      } else {
+        curgame.unwindMove(); // model fires onChange → provider bumps version
       }
-      //focusOnRoot(); see if I need this as ubiquitously as in dontnet.
-    } else {
-      deps.setLastCommand( {type: CommandTypes.NoMatter }); // Doesn't change  if repeatedly invoked
-      e.preventDefault();
-      curgame.unwindMove(); // model fires onChange → provider bumps version
-      return;
-    }
+    });
   }
   if (lower === "arrowright" && ! maccmd && curgame.canReplayMove()) {
-    deps.setLastCommand( {type: CommandTypes.NoMatter }); // Doesn't change  if repeatedly invoked
     e.preventDefault();
-    curgame.exitEditMode();
-    await curgame.replayMove();
-    deps.bumpVersion();
-    deps.bumpTreeHighlightVersion();
-    return;
+    return deps.runCommand(async () => {
+      curgame.exitEditMode();
+      await curgame.replayMove();
+      deps.bumpVersion();
+      deps.bumpTreeHighlightVersion();
+    });
   }
   if (lower === "arrowup" && ! control) {
-    deps.setLastCommand( {type: CommandTypes.NoMatter }); // Doesn't change  if repeatedly invoked
     e.preventDefault();
+    return deps.runCommand(() => {
     //curgame.exitEditMode();
-    curgame.selectBranchUp(); // Calls onchange if needed.
-    return;
+    // Calls onchange if needed.  Return the Promise so runCommand awaits completion, including
+    // dismissal of any message.
+      return curgame.selectBranchUp(); // Calls onchange if needed; await any message.
+    });
   }
   if (lower === "arrowdown" && ! control && curgame.canReplayMove()) {
-    deps.setLastCommand( {type: CommandTypes.NoMatter }); // Doesn't change  if repeatedly invoked
     e.preventDefault();
-    //curgame.exitEditMode();
-    curgame.selectBranchDown(); // Calls onchange if needed
-    return;
+    return deps.runCommand(() => {
+    // Calls onchange if needed.  Return the Promise so runCommand awaits completion, including
+    // dismissal of any message.
+      return curgame.selectBranchDown(); // Calls onchange if needed; await any message.
+    });
   }
   if (control && ! shift && ! alt && lower === "arrowup") {
     e.preventDefault(); // called before await so browser scrolling etc blocked immediately.
-    curgame.exitEditMode();
-    await curgame.moveBranchUp();   // or curgame.()
-    return;
+    return deps.runCommand(() => {
+      curgame.exitEditMode();
+      return curgame.moveBranchUp();   // or curgame.()
+    });
   }
 
   if (control && ! shift && ! alt && lower === "arrowdown") {
     e.preventDefault();
-    curgame.exitEditMode();
-    await curgame.moveBranchDown(); // or curgame.moveBranchOrderDown()
-    return;
+    return deps.runCommand(() => {
+      curgame.exitEditMode();
+      return curgame.moveBranchDown(); // or curgame.moveBranchOrderDown()
+    });
   }
 
   if (lower === "home" && curgame.canUnwindMove()) {
-    deps.setLastCommand( {type: CommandTypes.NoMatter }); // Doesn't change  if repeatedly invoked
     e.preventDefault();
-    curgame.exitEditMode();
-    curgame.gotoStart(); // signals onchange
-    return;
+    return deps.runCommand(() => {
+      curgame.exitEditMode();
+      curgame.gotoStart(); // signals onchange
+    });
   }
   if ((lower === "end" || (maccmd && lower === "arrowright")) && curgame.canReplayMove()) {
-    deps.setLastCommand( {type: CommandTypes.NoMatter }); // Doesn't change  if repeatedly invoked
     e.preventDefault();
-    curgame.exitEditMode();
-    curgame.gotoLastMove(); // signals onchange, and don't await in handleKeyDown says gpt5
-    return;
+    return deps.runCommand(() => {
+      curgame.exitEditMode();
+      return curgame.gotoLastMove(); // signals onchange
+    });
   }
   // CUT MOVE
   if ((control && e.code === "KeyX") || (e.code === "Delete") || e.code === "Backspace") {
-    deps.setLastCommand({ type: CommandTypes.NoMatter });
     e.preventDefault();
     e.stopPropagation();
-    if (curgame.canUnwindMove() &&
-        await curgame.message.confirm(
-          "Cut current move from game tree?  OK, is yes.  Escape/Cancel is no.")) {
-      curgame.exitEditMode();
-      curgame.cutMove(); // signals UI to update if makes changes
-    }
-    return;
+    return deps.runCommand(async () => {
+      if (curgame.canUnwindMove() &&
+          await curgame.message.confirm(
+            "Cut current move from game tree?  OK, is yes.  Escape/Cancel is no.")) {
+        curgame.exitEditMode();
+        await curgame.cutMove(); // signals UI to update and awaits any message
+      }
+    });
   }
   // PASTE MOVE
   if (control && !shift && e.code === "KeyV") { // "v"
-    deps.setLastCommand({ type: CommandTypes.NoMatter });
     e.preventDefault();
     e.stopPropagation();
-    if (curgame.canPaste()) {
-      await curgame.pasteMoveSameGame();
-      curgame.exitEditMode();
-    }
-    else
-      await curgame.message?.message("No cut move to paste at this time.");
-    return;
-  }
-  // PASTE MOVE ANOTHER GAME
-  if (control && shift && e.code === "KeyV") {
-    deps.setLastCommand({ type: CommandTypes.NoMatter });
-    e.preventDefault();
-    e.stopPropagation();
-    const games = deps.getGames();
-    if (games.length >= 2) {
-      const other = games.findIndex( (g) => curgame !== g && g.canPaste() );
-      if (other !== -1) {
-        await curgame.pasteMoveOtherGame(games[other]);
+    return deps.runCommand(async () => {
+      if (curgame.canPaste()) {
+        await curgame.pasteMoveSameGame();
         curgame.exitEditMode();
       }
       else
-        await curgame.message?.message("No other game has a cut move at this time.");
-    } else
-        await curgame.message?.message("No other game has a cut move at this time.");
-    return;
+        await curgame.message?.message("No cut move to paste at this time.");
+    });
+  }
+  // PASTE MOVE ANOTHER GAME
+  if (control && shift && e.code === "KeyV") {
+    e.preventDefault();
+    e.stopPropagation();
+    return deps.runCommand(async () => {
+      const games = deps.getGames();
+      if (games.length >= 2) {
+        const other = games.findIndex( (g) => curgame !== g && g.canPaste() );
+        if (other !== -1) {
+          await curgame.pasteMoveOtherGame(games[other]);
+          curgame.exitEditMode();
+        }
+        else
+          await curgame.message?.message("No other game has a cut move at this time.");
+      } else
+          await curgame.message?.message("No other game has a cut move at this time.");
+    });
   }
   // COPY PATHNAME
   else if (! shift && ! alt && control && e.code === "KeyC") {
-    deps.setLastCommand({ type: CommandTypes.NoMatter });
     e.preventDefault();
     e.stopPropagation();
-    // filename is full path in Electron; filebase in browser
-    const text = curgame.filename ?? curgame.filebase ?? ""; 
-    if (text === "") {
-      await deps.showMessage("No file is associated with the current game.");
-      return;
-    }
-    // web clipboard API (works in Electron too)
-    try {
-      await navigator.clipboard.writeText(text);
-      // await deps.showMessage(`Copied: ${text}`);
-    } catch {
-      // If the browser disallows it (e.g., not a secure context), let the user know.
-      await deps.showMessage("Copy failed (clipboard permissions).");
-    }
-    return;
+    return deps.runCommand(async () => {
+      // filename is full path in Electron; filebase in browser
+      const text = curgame.filename ?? curgame.filebase ?? "";
+      if (text === "") {
+        await deps.showMessage("No file is associated with the current game.");
+        return;
+      }
+      // web clipboard API (works in Electron too)
+      try {
+        await navigator.clipboard.writeText(text);
+        // await deps.showMessage(`Copied: ${text}`);
+      } catch {
+        // If the browser disallows it (e.g., not a secure context), let the user know.
+        await deps.showMessage("Copy failed (clipboard permissions).");
+      }
+    });
   } // copy file name
 
 } // handlekeypress()
@@ -987,10 +1221,10 @@ function isEditingTarget (t: EventTarget | null): boolean {
 /// no update if I add the message dialog to CmdDependencies the one place I create them.
 ///
 async function doOpenButtonCmd (
-    {gameRef, bumpVersion, fileBridge, getGames, setGames, setGame, setLastCommand, getDefaultGame,
-     setDefaultGame, bumpTreeLayoutVersion, showMessage, appStorageBridge}: CmdDependencies) :  
+    {gameRef, bumpVersion, fileBridge, getGames, setGames, setGame, getDefaultGame,
+     setDefaultGame, bumpTreeLayoutVersion, showMessage, appStorageBridge,
+     getPendingAutoSave}: CmdDependencies) :
         Promise<void> {
-  setLastCommand({ type: CommandTypes.NoMatter }); 
   //
   // TRYING WEIRD IMPL THAT MAKES THE ENTIRE BODY BE A CONTINUATION PASSED TO checkDirtySave SO THAT
   // BROWSER DOESN'T DENY OPENING FILE DUE TO AWAITING FILE SAVE, DIALOG CLICK KEEPS USER ACTIVATION.
@@ -1028,7 +1262,8 @@ async function doOpenButtonCmd (
       addOrGotoGame({idx: openidx}, gameRef.current, games, setGame, setGames, getDefaultGame, setDefaultGame);
     } else {
       await doOpenGetFileGame(fileHandle, filename, data, fileBridge, gameRef, appStorageBridge,
-                              showMessage!, {setGame, getGames, setGames, getDefaultGame, 
+                              getPendingAutoSave, showMessage!, {setGame, getGames, setGames,
+                                                                getDefaultGame,
                                              setDefaultGame});
       bumpVersion();
       bumpTreeLayoutVersion();
@@ -1036,7 +1271,7 @@ async function doOpenButtonCmd (
     focusOnRoot();
   }; // whole body as doOpenContinuation
   // 
-  await checkDirtySave(gameRef.current, fileBridge, appStorageBridge,
+  await checkDirtySave(gameRef.current, fileBridge, appStorageBridge, getPendingAutoSave,
                        getDefaultGame, setDefaultGame, false, // don't delete autosave if no save
                        showMessage!, doOpenContinuation);
   //
@@ -1094,12 +1329,13 @@ async function doOpenButtonCmd (
 /// Open dialog (and sometimes your New Game modal timing) never shows.
 ///
 async function checkDirtySave (g: Game, fileBridge: FileBridge, appStorage: AppStorageBridge,
+                               getPendingAutoSave: GetPendingAutoSave,
                                getDefaultGame: () => Game | null,
                                setDefaultGame: (g: Game | null) => void,
                                closing: boolean,
                                message: ShowMessageDialogSig,
                                continuation: () => void | Promise<void>): Promise<void> {
-  // A continuation can be synchronous (New Game) or async (Open or Close).  Await either.  Continue
+  // A continuation can be synchronous or async (New Game, Open, Close).  Await either.  Continue
   // on successful save, Don't Save, or cancelled Save As.  Do not automatically continue after a
   // failed save.
   try {
@@ -1114,7 +1350,7 @@ async function checkDirtySave (g: Game, fileBridge: FileBridge, appStorage: AppS
         onConfirm: async () => {
           let warning: string | null = null;
           try {
-            const result = await saveGameToFile(g, fileBridge, appStorage,
+            const result = await saveGameToFile(g, fileBridge, appStorage, getPendingAutoSave,
                                                 getDefaultGame, setDefaultGame,
                                                 g.saveCookie === null ? "game01.sgf" : 
                                                   g.filename!, g.saveCookie === null);
@@ -1143,7 +1379,8 @@ async function checkDirtySave (g: Game, fileBridge: FileBridge, appStorage: AppS
         onCancel: async () => {
           // Close game means user is done and chose not to save, so no need to keep auto save.
           if (closing) {
-            const warning = await tryDeleteAutoSave(appStorage, getAutoSaveName(g.filebase));
+            const warning = await tryDeleteAutoSave(appStorage, getAutoSaveName(g.filebase),
+                                                    getPendingAutoSave);
             if (warning !== null) await message(warning);
           }
           await continuation();
@@ -1163,13 +1400,13 @@ async function checkDirtySave (g: Game, fileBridge: FileBridge, appStorage: AppS
 async function doOpenGetFileGame (
     fileHandle: unknown, filename: string, data: string, fileBridge: FileBridge,
     gameref: React.MutableRefObject<Game>, appStorage: AppStorageBridge,
-    showMessage: ShowMessageDialogSig,
+    getPendingAutoSave: GetPendingAutoSave, showMessage: ShowMessageDialogSig,
     gamemgt: {setGame: (g: Game) => void, getGames: () => Game[], setGames: (gs: Game[]) => void,
               getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void}) {
   let warning: string | null = null;
   try {
     warning = await getFileGameCheckingAutoSave // THIS IS THE ESSENCE OF THIS FUNCTION
-      (fileHandle, filename, fileBridge, data, appStorage, showMessage,
+      (fileHandle, filename, fileBridge, data, appStorage, getPendingAutoSave, showMessage,
        {gameRef: gameref, ...gamemgt});
   } catch (err: unknown) {
     const kind = err instanceof SGFError ? "IO/SGF Error" : "Error";
@@ -1190,7 +1427,7 @@ async function doOpenGetFileGame (
 ///
 async function getFileGameCheckingAutoSave 
     (fileHandle: unknown, filename: string, fileBridge: FileBridge, data: string,
-     appStorage: AppStorageBridge, showMessage: ShowMessageDialogSig,
+     appStorage: AppStorageBridge, getPendingAutoSave: GetPendingAutoSave, showMessage: ShowMessageDialogSig,
      gamemgt: {gameRef: React.MutableRefObject<Game>, setGame: (g: Game) => void,
                getGames: () => Game[], setGames: (gs: Game[]) => void,
                getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void}):
@@ -1200,6 +1437,11 @@ async function getFileGameCheckingAutoSave
   let recoveryExists = false;
   let warning: string | null = null;
   try {
+    // Open's picker has already returned.  Wait here, before inspecting recovery existence/date
+    // or reading/deleting the file, not before requesting the picker.  With foreground
+    // execution reserved, no new autosave can start while we do this work.
+    const pending = getPendingAutoSave();
+    if (pending !== null) await pending;
     recoveryExists = await appStorage.exists(autoSaveName);
   } catch (err) {
     // App storage may be unavailable even when ordinary file IO is working.  Keep Open usable.
@@ -1268,15 +1510,14 @@ async function parseAndCreateGame (fileHandle: unknown, filename: string, fileBr
 //// Save Commands
 ///
 
-async function doWriteGameCmd ({ gameRef, bumpVersion, fileBridge, setLastCommand, getDefaultGame,
-                                 setDefaultGame, appStorageBridge, showMessage }: CmdDependencies,
+async function doWriteGameCmd ({ gameRef, bumpVersion, fileBridge, getDefaultGame,
+                                 setDefaultGame, appStorageBridge, getPendingAutoSave, showMessage }: CmdDependencies,
                                  flipped = false): Promise<void> {
-  setLastCommand({ type: CommandTypes.NoMatter }); // Don't change behavior if repeatedly invoke.
   const g = gameRef.current;
   try {
     g.saveCurrentComment();
-    const result = await saveGameToFile(g, fileBridge, appStorageBridge, getDefaultGame,
-                                        setDefaultGame, flipped ? "flipped-game-view.sgf" : 
+    const result = await saveGameToFile(g, fileBridge, appStorageBridge, getPendingAutoSave,
+                                        getDefaultGame, setDefaultGame, flipped ? "flipped-game-view.sgf" :
                                                                   (g.filename ?? "game.sgf"),
                                         false, flipped);
     if (result !== null && result.cleanupWarning !== null)
@@ -1290,15 +1531,14 @@ async function doWriteGameCmd ({ gameRef, bumpVersion, fileBridge, setLastComman
   }
 } // doWriteGameCmd()
 
-async function saveAsCommand ({ gameRef, bumpVersion, fileBridge, setLastCommand, getDefaultGame,
-                                setDefaultGame, appStorageBridge, showMessage }: CmdDependencies):
+async function saveAsCommand ({ gameRef, bumpVersion, fileBridge, getDefaultGame,
+                                setDefaultGame, appStorageBridge, getPendingAutoSave, showMessage }: CmdDependencies):
     Promise<void> {
-  setLastCommand({ type: CommandTypes.NoMatter }); // Don't change behavior if repeatedly invoke.
   const g = gameRef.current;
   try {
     g.saveCurrentComment();
-    const result = await saveGameToFile(g, fileBridge, appStorageBridge, getDefaultGame,
-                                       setDefaultGame, g.filename ?? "game.sgf", true);
+    const result = await saveGameToFile(g, fileBridge, appStorageBridge, getPendingAutoSave,
+                                       getDefaultGame, setDefaultGame, g.filename ?? "game.sgf", true);
     if (result !== null && result.cleanupWarning !== null)
       await showMessage(result.cleanupWarning);
   } catch (err) {
@@ -1320,6 +1560,7 @@ async function saveAsCommand ({ gameRef, bumpVersion, fileBridge, setLastCommand
 ///
 async function saveGameToFile (
     g: Game, fileBridge: FileBridge, appStorage: AppStorageBridge,
+    getPendingAutoSave: GetPendingAutoSave,
     getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void,
     suggestedName: string, saveAs: boolean, flipped = false):
     Promise<{cleanupWarning: string | null} | null> {
@@ -1334,12 +1575,62 @@ async function saveGameToFile (
   g.isDirty = false;
   if (g === getDefaultGame()) setDefaultGame(null);
   g.onChange();
-  return {cleanupWarning: await tryDeleteAutoSave(appStorage, autoSaveName)};
+  // Wait for an earlier recovery writer only now, after the user-file picker/write succeeds.
+  // Otherwise that writer could recreate the recovery file after we delete it.  Flipped export
+  // and cancelled/failed saves return or throw above without deleting recovery.
+  return {cleanupWarning: await tryDeleteAutoSave(appStorage, autoSaveName, getPendingAutoSave)};
 }
 
 ///
 //// App Closing Saving and Cleanups
 ///
+
+/// doAppCloseCmd runs under runCommand.  Main owns the native close event and supplies the native
+/// confirmation dialog.  The renderer owns the decisions, save order, and recovery cleanup.
+/// Return true only after all dirty games have been handled.  A cancelled close leaves all games
+/// open; successful saves and explicit Don't Save decisions take effect as we process each game.
+///
+async function doAppCloseCmd (curGame: Game, games: Game[], fileBridge: FileBridge,
+                              appStorageBridge: AppStorageBridge, getPendingAutoSave: GetPendingAutoSave,
+                              getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void,
+                              confirmAppClose: NonNullable<Window["electron"]>["confirmAppClose"]):
+    Promise<boolean> {
+  // Capture only the displayed game's uncontrolled comment textarea before inspecting dirty state.
+  curGame.saveCurrentComment();
+  // No new background autosave can start under the foreground reservation.  Wait for any
+  // previous writer before deleting recovery files, including when there are no dirty games.
+  const pending = getPendingAutoSave();
+  if (pending !== null) await pending;
+
+  const dirtyGames = getDirtyGamesForAppClose(games);
+  if (dirtyGames.length === 0) return true;
+
+  // Prompt for Each is the default action; Save All avoids individual confirmations but still
+  // opens Save As for games without a file association.  A single dirty game needs no overview.
+  let saveAll = false;
+  if (dirtyGames.length > 1) {
+    const choice = await confirmAppClose(dirtyGames.map(g => exhaustiveGameBasename(g)));
+    if (choice !== "promptEach" && choice !== "saveAll") return false;
+    saveAll = choice === "saveAll";
+  }
+
+  for (const g of dirtyGames) {
+    const choice = saveAll ? "save" : await confirmAppClose([exhaustiveGameBasename(g)]);
+    if (choice === "save") {
+      // Save As cancellation or a failed write aborts close.  Earlier successful saves stand.
+      if (! await saveGameBeforeClose(g, fileBridge, appStorageBridge, getPendingAutoSave,
+                                      getDefaultGame, setDefaultGame)) return false;
+    } else if (choice === "discard") {
+      // The user explicitly chose Don't Save.  Delete this game's autosave now, not after the
+      // remaining prompts.  Keep the game dirty in case a later prompt cancels application close.
+      // A cleanup failure is logged by tryDeleteAutoSave but does not interrupt closing.
+      await tryDeleteAutoSave(appStorageBridge, getAutoSaveName(g.filebase));
+    } else {
+      return false; // Cancel Close (or an unexpected response) leaves the application open.
+    }
+  }
+  return true;
+}
 
 /// exhaustiveGameBasename returns the basename to be shown in the native close prompt.  This tries
 /// extra hard, ignoring invariants, and testing heavily.  It uses "unnamed" for games without
@@ -1381,21 +1672,22 @@ function getDirtyGamesForAppClose (games: Game[]): Game[] {
 ///
 async function saveGameBeforeClose (
     g: Game, fileBridge: FileBridge, appStorageBridge: AppStorageBridge,
+    getPendingAutoSave: GetPendingAutoSave,
     getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void):
     Promise<boolean> {
   try {
     const saveAs = g.saveCookie === null || g.filename === null || g.filename === "";
     const suggestedName = g.filename !== null && g.filename !== "" ? g.filename : "game01.sgf";
-    const result = await saveGameToFile(g, fileBridge, appStorageBridge, getDefaultGame,
-                                       setDefaultGame, suggestedName, saveAs);
+    const result = await saveGameToFile(g, fileBridge, appStorageBridge, getPendingAutoSave,
+                                       getDefaultGame, setDefaultGame, suggestedName, saveAs);
     // Cleanup warnings were logged; they do not prevent closing after a successful write.
     return result !== null;
   } catch (err) {
     const detail = `Could not save ${exhaustiveGameBasename(g)}.  ` +
                    `The application will remain open.\n\n${errorDetail(err)}`;
     console.error(detail);
-    // Do not wait for the user to dismiss a renderer dialog before replying to main.
-    void g.message!.message(detail).catch(console.error);
+    // The close command owns this error dialog, just like other foreground commands.
+    await g.message!.message(detail);
     return false;
   }
 }
@@ -1531,9 +1823,9 @@ async function updateCurrentComment(s: string, curgame: Game): Promise<void> {
 ///
 
 /// gameInfoCmd saves the game comment if shown currently, lifts any parsed game properties to
-/// game.miscGameInfo, and launches the dialog.
+/// game.miscGameInfo, and launches the dialog.  The command owns it until confirmation or cancel.
 ///
-function gameInfoCmd (curgame: Game, showGameInfo: () => void) {
+function gameInfoCmd (curgame: Game, showGameInfo: () => Promise<void>): Promise<void> {
   // in case we're on the empty board state and comment is modified.
   curgame.saveCurrentComment(); 
   // Lift parsed game properties to .miscGameInfo if it isn't already superceding game properties.
@@ -1545,8 +1837,8 @@ function gameInfoCmd (curgame: Game, showGameInfo: () => void) {
     }
   } else if (curgame.miscGameInfo === null)
     curgame.miscGameInfo = {};
-  // Launch dialog
-  showGameInfo();
+  // Launch dialog and return its lifetime to runCommand.
+  return showGameInfo();
 }
 
 /// closeGameCmd handles swapping out current game if necessary, checking dirty save, 
@@ -1555,11 +1847,11 @@ function gameInfoCmd (curgame: Game, showGameInfo: () => void) {
 /// dialog in this version, can simplify, and if dialog need to pass all the dependencies.
 ///
 async function closeGameCmd (game: Game, deps: CmdDependencies): Promise<void> {
-  deps.setLastCommand({ type: CommandTypes.NoMatter }); // last command kind
   // checkDirtySave will set default game to null if we save the default game, but if we're saving
   // default game here, then we're about to close it and set it to null anyway.  If we need a new
   // one, then blow we make and set it.
-  await checkDirtySave(game, deps.fileBridge, deps.appStorageBridge, deps.getDefaultGame, deps.setDefaultGame,
+  await checkDirtySave(game, deps.fileBridge, deps.appStorageBridge, deps.getPendingAutoSave,
+                       deps.getDefaultGame, deps.setDefaultGame,
                        true, // closing; a real save failure must leave the game open
                        deps.showMessage!,
                        () => removeGame(deps, game)); // only remove if continuation runs
@@ -1685,9 +1977,14 @@ async function maybeAutoSave (g: Game, appStorageBridge: AppStorageBridge,
 
 /// tryDeleteAutoSave handles recovery-file cleanup separately from the operation that prompted it.
 /// Failure is a warning, never a reason to undo an otherwise successful file write or open.
+/// Save and Close pass getPendingAutoSave to wait for an earlier writer before deletion.
+/// Startup already excludes autosave, and Open already waited before inspecting recovery.
 ///
-async function tryDeleteAutoSave (appStorage: AppStorageBridge, name: string): Promise<string | null> {
+async function tryDeleteAutoSave (appStorage: AppStorageBridge, name: string,
+                                  getPendingAutoSave?: GetPendingAutoSave): Promise<string | null> {
   try {
+    const pending = getPendingAutoSave?.() ?? null;
+    if (pending !== null) await pending;
     if (await appStorage.exists(name) && ! await appStorage.delete(name))
       throw new Error("Could not delete the recovery file.");
     return null;

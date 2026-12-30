@@ -4,7 +4,6 @@ import  { StoneColors, AdornmentKinds } from "../models/Board";
 import type { StoneColor, Adornment } from "../models/Board";
 import { DEFAULT_BOARD_SIZE } from "../models/Game";
 import { GameContext, focusOnRoot } from "../models/AppGlobals";
-import { CommandTypes } from "../models/game-management";
 import { debugAssert } from "../debug-assert";
 
 /// Stone art (bundled by Vite). These are used as textures for <image/> in the SVG for white stones.
@@ -123,8 +122,7 @@ export default function GoBoard({ responsive = true, useStonesAndGrain = true}: 
     async (e: React.MouseEvent<SVGSVGElement>) => {
       debugAssert(appGlobals !== null && appGlobals !== undefined, 
                   "AppGlobals missing: how could someone click before we're ready?!.");
-      // Don't change behavior on repeated clicks
-      appGlobals.setLastCommand( {type: CommandTypes.NoMatter }); 
+      // Hit testing only reads the UI.  A missed intersection is not a command.
       const svg = e.currentTarget;
       const pt = svg.createSVGPoint();
       pt.x = e.clientX; // pixels from left
@@ -139,56 +137,60 @@ export default function GoBoard({ responsive = true, useStonesAndGrain = true}: 
       // Also, Move coordinates are 1-based for the vernacular of Go boards.
       const row = grid.y + 1;
       const col = grid.x + 1;
-      // Fetch game and board fresh to ensure latest and not closed over stale ref from render.
-      const curGame = appGlobals?.getGame ? appGlobals.getGame() : appGlobals?.game;
-      debugAssert(curGame !== null, "Eh?! How can there be no game, but we're clicking?!");
-      const curBoard = curGame.board;
-      // Modifier-clicks toggle adornments and black/white stones in edit move mode.
-      const ctrl = e.ctrlKey || e.getModifierState("Control") ||
-                   (window.electron?.platform === "darwin" &&
-                     (e.metaKey || e.getModifierState("Meta")));
-      const shift = e.shiftKey || e.getModifierState("Shift");
-      const alt = e.altKey || e.getModifierState("Alt");
-      focusOnRoot(); // Put focus back on root before returning in case it is in the comment box
-      // Edit move mode changes left click (black) and left shift click (white), and clicking on an
-      // occupied point removes that stone.  square adornments need a new binding in edit move mode.
-      if (curGame.editMode && ctrl && shift) {
-        curGame.toggleAdornment(AdornmentKinds.Square, row, col);
-        return;
-      }
-      // Need previous test first so that simple ctrl test doesn't mask more specific test.
-      if (ctrl) { curGame.toggleAdornment(AdornmentKinds.Triangle, row, col); return; }
-      if (alt) { curGame.toggleAdornment(AdornmentKinds.Letter, row, col); return; }
-      // Edit move mode changes clicking
-      if (curGame.editMode) {
-        const color = shift ? StoneColors.White : StoneColors.Black;
-        await curGame.editStoneClick(row, col, color); // editStoneClick bumps version
-        return;
-      }
-      // Didn't return due to edit move mode, so check for square adornment click
-      else if (shift) { curGame.toggleAdornment(AdornmentKinds.Square, row, col); return; }
-      /// Normal click...
-      const curMove = curGame.currentMove;
-      if (curMove !== null && curMove.row === row && curMove.column === col) {
-        if (curMove.next === null)
-          curGame.cutMove();
-        else
-          void curGame.message.message("Tapping last move to undo only works if there is no " +
-                                       "sub tree hanging from it.\nPlease use delete/Cut Move.");
-
-      } else if (curBoard.moveAt(row, col) !== null) {
-        void curGame.message.message("You can't play on an occupied point.");
-        return;
-      } else {
-        // Make move in the game model via GameContext/appGlobals, bump version to re-render.
-        const m = await curGame.makeMove(row, col);
-        if (m !== null) {
-          // Game.makeMove updates the model & provider bumps version -> memo below will re-run
-          appGlobals.bumpVersion();
-          appGlobals.bumpTreeLayoutVersion();
-          appGlobals.bumpTreeHighlightVersion();
+      // Includes the Mac control-click path via handleContextMenu.  No edit, focus change, history
+      // change or tree tick is allowed until runCommand admits this independent click.
+      await appGlobals.runCommand(async () => {
+        // Fetch game and board fresh to ensure latest and not closed over stale ref from render.
+        const curGame = appGlobals.getGame();
+        debugAssert(curGame !== null, "Eh?! How can there be no game, but we're clicking?!");
+        const curBoard = curGame.board;
+        // Modifier-clicks toggle adornments and black/white stones in edit move mode.
+        const ctrl = e.ctrlKey || e.getModifierState("Control") ||
+                     (window.electron?.platform === "darwin" &&
+                       (e.metaKey || e.getModifierState("Meta")));
+        const shift = e.shiftKey || e.getModifierState("Shift");
+        const alt = e.altKey || e.getModifierState("Alt");
+        focusOnRoot(); // Put focus back on root before returning in case it is in the comment box
+        // Edit move mode changes left click (black) and left shift click (white), and clicking on an
+        // occupied point removes that stone.  square adornments need a new binding in edit move mode.
+        if (curGame.editMode && ctrl && shift) {
+          await curGame.toggleAdornment(AdornmentKinds.Square, row, col);
+          return;
         }
-      }
+        // Need previous test first so that simple ctrl test doesn't mask more specific test.
+        if (ctrl) { await curGame.toggleAdornment(AdornmentKinds.Triangle, row, col); return; }
+        if (alt) { await curGame.toggleAdornment(AdornmentKinds.Letter, row, col); return; }
+        // Edit move mode changes clicking
+        if (curGame.editMode) {
+          const color = shift ? StoneColors.White : StoneColors.Black;
+          await curGame.editStoneClick(row, col, color); // editStoneClick bumps version
+          return;
+        }
+        // Didn't return due to edit move mode, so check for square adornment click
+        else if (shift) { await curGame.toggleAdornment(AdornmentKinds.Square, row, col); return; }
+        /// Normal click...
+        const curMove = curGame.currentMove;
+        if (curMove !== null && curMove.row === row && curMove.column === col) {
+          if (curMove.next === null)
+            await curGame.cutMove();
+          else
+            await curGame.message.message("Tapping last move to undo only works if there is no " +
+                                         "sub tree hanging from it.\nPlease use delete/Cut Move.");
+
+        } else if (curBoard.moveAt(row, col) !== null) {
+          await curGame.message.message("You can't play on an occupied point.");
+          return;
+        } else {
+          // Make move in the game model via GameContext/appGlobals, bump version to re-render.
+          const m = await curGame.makeMove(row, col);
+          if (m !== null) {
+            // Game.makeMove updates the model & provider bumps version -> memo below will re-run
+            appGlobals.bumpVersion();
+            appGlobals.bumpTreeLayoutVersion();
+            appGlobals.bumpTreeHighlightVersion();
+          }
+        }
+      });
     },
     // gpt5 thinks this is right:
     //    [stones, nextColor, cellSize, boardSize, geom.gridStart, appGlobals]

@@ -186,8 +186,7 @@ export async function gotoNextGameCmd
      last: LastCommand): Promise<void> {
   const games = deps.getGames();
   if (games.length < 2) {
-    deps.gameRef.current.message?.message("Only one game open currently.  Can't switch games.");
-    deps.setLastCommand( { type: CommandTypes.NoMatter });
+    await deps.gameRef.current.message?.message("Only one game open currently.  Can't switch games.");
     return;
   }
   let idx = 1;
@@ -200,7 +199,6 @@ export async function gotoNextGameCmd
     // the user sees each game in order of most recently visited at the time they started the cmd.
     idx = idx === games.length ? idx - 1 : idx;
   }
-  deps.gameRef.current.saveCurrentComment();
   addOrGotoGame({idx}, deps.gameRef.current, games, deps.setGame, deps.setGames,
                 deps.getDefaultGame, deps.setDefaultGame);
   deps.setLastCommand({ type: CommandTypes.GotoNextGame, cookie: { idx } })
@@ -215,6 +213,10 @@ export function addOrGotoGame (arg: { g: Game } | { idx: number }, curGame: Game
                                setGame: (g: Game) => void, setGames: (gs: Game[]) => void,
                                getDefaultGame: () => Game | null, setDefaultGame: (g: Game | null) => void
                               ): void {
+  // All registered games use the same uncontrolled textarea.  Capture ONLY the currently
+  // displayed game, before testing the unused default or wiring/displaying the incoming game.
+  // An otherwise unused default board may have a newly typed comment that makes it dirty.
+  curGame.saveCurrentComment();
   // Remove default game if unused
   const defaultGame = getDefaultGame();
   let newGames: Game[] | null = games;
@@ -229,7 +231,7 @@ export function addOrGotoGame (arg: { g: Game } | { idx: number }, curGame: Game
   newGames = "idx" in arg ? moveGameToMRU(newGames, idx) : [arg.g, ...newGames];
   setGames(newGames);
   setGame(newGames[0]);
-  newGames[0].setComments(newGames[0].comments);
+  // setGame wires the incoming game's callbacks before we display its current comment.
   const newCurrent = newGames[0];
   newCurrent.setComments(newCurrent.currentMove !== null ? newCurrent.currentMove.comments :
                                                            newCurrent.comments);
