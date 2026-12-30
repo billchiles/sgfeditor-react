@@ -23,7 +23,6 @@
 ///
 import { StoneColors, type StoneColor } from "./Board";
 import { Move } from "./Board";
-import type { ParsedGame } from "./sgfparser";
 import { debugAssert } from "../debug-assert";
 
 
@@ -81,7 +80,7 @@ export function getTreeViewModelColumnsSize () {return treeViewModelColumns;}
 /// but later it complained this wasn't of type Game.  I left this as example of something you can
 /// do in typescript.
 ///
-export function getGameTreeModel (game: { firstMove: Move | null; parsedGame: ParsedGame | null;
+export function getGameTreeModel (game: { firstMove: Move | null;
                                          branches: Move[] | null;}): (TreeViewNode | null)[][] {
   let start: Move | null = null;
   // Get start node mock move for empty board state.  Do not use board.NoIndex, need distinct index.

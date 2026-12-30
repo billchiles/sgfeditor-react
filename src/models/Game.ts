@@ -64,9 +64,6 @@ export class Game {
   onTreeLayoutChange!: () => void; // full re-render, layout/topolgy change
   onTreeHighlightChange!: () => void; // just highlights or scrolling changes possible
   message!: MessageOrQuery; // optional sink (alert/confirm etc.)
-  // NO LONGER USED -- When a move is reified from a ParsedNode during replay/rendering, need to 
-  // tell the UI layer the mapping from moves to view models needs updating.
-  onParsedNodeReified?: (oldKey: /* ParsedNode */ any, newMove: Move) => void;
   getComments!: () => string; // read current comment from UI, explicitly controlled element
   setComments!: (text: string) => void; // set current comment
 

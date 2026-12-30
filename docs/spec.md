@@ -318,7 +318,7 @@ Current design:
 
 * parser returns `ParsedGame` with root `properties`
 * move tree is represented directly as `Move` objects
-* each node carries `parsedProperties` for SGF fidelity and to lazily reify Move via `liftPropertiesToMove` and `readyForRendering`.
+* each node carries `parsedProperties` for SGF fidelity and lazy initialization of the existing Move via `liftPropertiesToMove` and `readyForRendering`.
 
 **Parser output invariant:** When a `Move` comes **directly from the parser**, it starts with `row = Board.NoIndex`, `column = Board.NoIndex`, `color = NoColor`, **`isPass = false`**, `rendered = false`, `isLifted = false`, and `parsedProperties` set to the raw SGF props (possibly empty). The parser **does not** decide pass/non-pass.  (This matches `parseNodeToMove` setting `move.isPass = false`.)
 
@@ -674,7 +674,6 @@ It is React-first UI, and there are no imperative element cleanups.  It renders 
 
   * Builds an **identity map** `Map<Move | "start", TreeViewNode>` from the layout matrix (with a `"start"` key).
   * Renders **SVG** nodes/edges; handles **scroll-to-current**.
-  * **LEGACY Registers a remapper** so the model can signal `ParsedNode → Move` swaps without recomputing layout.  NO LONGER USED because ParseNode no longer exists in code, but the remapper and callback are still wired up in the code.
   * Implements **highlights** (current, next-branch, comment) and **move labeling**.
 
 * **`Game.ts`** (model):
@@ -683,12 +682,10 @@ It is React-first UI, and there are no imperative element cleanups.  It renders 
 
     * `onTreeLayoutChange()` → topology changed (new/removed/reordered nodes) → recompute layout.
     * `onTreeHighlightChange()` → highlights/scroll only → do **not** recompute layout.
-  * LEGACY Emits `onParsedNodeReified(parsed, move)` during replay to eagerly remap identity in the UI.  No longer needed now that ParseNode no longer exists.
 
 * **`AppGlobals.tsx`** (provider):
 
   * **Single place** that wires callbacks on a `Game` **inside `setGame(g)`** (initial game and all new ones).
-  * Exposes LEGACY `setTreeRemapper(fn)` to let `TreeView` register its remap function; forwards `onParsedNodeReified` to it.  NO LONGER NEEDED now that ParseNode no longer exists, but the remapper and callback are still wired up in the code.
 
 ---
 
@@ -714,10 +711,9 @@ It is React-first UI, and there are no imperative element cleanups.  It renders 
   * Every placed node (including Start) is keys → node.
   * `"start"` maps to a TreeViewNode at `[0,0]` cell with a sentinel `new Move(-1, -1, StoneColors.NoColor)` for convenience.  It makes walking the TreeViewNode graph uniform (all Move objects), so there is no special empty / start board object type.
 
-* **LEGACY Remapping** (two paths, NO LONGER NEEDED now that ParseNode no longer exists, but remapper and the callback are still wired up in the code.):
-
-  1. **LEGACY Proactive**: `Game` calls `onParsedNodeReified(parsed, move)`. The UI deletes the `parsed` key, adds `move` key, and sets `node.node = move`.  
-  2. **Lazy**: UI lookups use `lookupOrRemap(key)`; if `move` isn’t found but `move.parsedNode` is, UI swaps on the spot (C# parity).
+* **Stable Move identity**: The layout nodes and identity map reference the existing Move objects.
+  Lifting and readying a Move update its properties in place, without changing its identity.
+  Rebuild the layout and map when topology or the current game changes.
 
 ---
 
@@ -755,10 +751,10 @@ It is React-first UI, and there are no imperative element cleanups.  It renders 
 
 ### 10.5 Highlight Logic
 
-* **Current**: if `current === null`, highlight `"start"`. Otherwise resolve via `lookupOrRemap(current)` so forward navigation highlights immediately even before eager remap fires.
+* **Current**: if `current === null`, highlight `"start"`.  Otherwise resolve via `lookupMove(current)` using the existing Move identity.
 
 * **Selected next branch** (outline):
-  Derive from the **placed graph**: `currentCell.next ?? currentCell.branches?.[0]` (or same logic anchored at Start when `current === null`).
+  If the current Move has branches, resolve its selected successor (`current.next`) in the identity map.  At Start, resolve `game.firstMove` if root branches exist.
   Only show the outline when there’s actually a next/branch.
 
 ---
@@ -793,7 +789,6 @@ It is React-first UI, and there are no imperative element cleanups.  It renders 
   * `g.onChange` → `bumpVersion`
   * `g.onTreeLayoutChange` → `bumpTreeLayoutVersion`
   * `g.onTreeHighlightChange` → `bumpTreeHighlightVersion`
-  * `g.onParsedNodeReified` → forward to `treeRemapperRef.current(oldKey, newMove)`
 * The initial `Game` is created via `useRef(new Game())`; on mount we call `setGame(g)` to make it current and **wire** callbacks the same way we do for any new/loaded game.
 
 ---
@@ -1165,8 +1160,6 @@ Historical references to "setup node converted to pass + adornments" are legacy 
 notes and should not define current behavior.
 
 checkDirtySave no longer relies on `lastCommand` to skip dirty save prompt in order to keep user-initiation context to show open dialog.
-
-Tree view no longer needs a registered remapper because we erased ParseNode from the code and no longer hot swap a Move for a ParseNode in the game tree.  The remapper and callback are still wired up in the code but not called.
 
 Historically, `parsedBadNodeMessage` was also a parser sentinel for nodes without B/W.  Classification now derives from the raw properties before lifting and `isEditNode` after lifting.  The field and the obsolete delayed error propagation were removed in Batch C.
 

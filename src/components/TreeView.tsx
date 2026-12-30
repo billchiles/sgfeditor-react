@@ -12,8 +12,8 @@
 ///     then horizontal fan to children at (row+1, col+1), etc.
 /// - Node visuals are minimal for now (colored discs + small labels).
 ///
-/// NOTE: This component expects the caller to provide { grid, index } from getGameTreeModel() and
-///       a currentNode pointer (Move | "start") to drive highlight & scrolling.
+/// NOTE: The caller provides treeViewModel from getGameTreeModel() and the current Move
+///       (null at Start) to drive highlighting and scrolling.
 
 import React from "react";
 import { Move, StoneColors } from "../models/Board";
@@ -50,10 +50,8 @@ const TARGET_BOTTOM_MARGIN = 32; // for below case
 /// Architecture
 ///   - This is a *pure* view component: it does not compute layout. It only:
 ///       1) Builds a Move -> TreeViewNode map (identity map) from the grid
-///       2) Registers a "remapper" so the model can replace ParsedNode->Move during replay
-///          THIS IS NO LONGER USED because ParsedNodes are gone
-///       3) Draws edges and nodes (SVG) based on the TreeViewNode graph
-///       4) Scrolls to keep the current node visible
+///       2) Draws edges and nodes (SVG) based on the TreeViewNode graph
+///       3) Scrolls to keep the current node visible
 /// Rendering order (painter’s algorithm)
 ///   - Edges (lines) are drawn first (behind)
 ///   - For each node cell:
@@ -71,8 +69,8 @@ const TARGET_BOTTOM_MARGIN = 32; // for below case
 ///   - If the current cell is partially out of view:
 ///       • Horizontal: bias left (place near the left)
 ///       • Vertical:   if BELOW → near bottom; if ABOVE → near top
-/// Important: This component does not mutate the model grid. The only mutation is the
-///            identity map (Map) when replay reifies a ParsedNode into a Move, NO LONGER EXISTS.
+/// Important: Parsed Moves retain their identity as properties are lifted and readied for
+/// rendering.  This component does not mutate the model grid or update map entries during replay.
 /// 
 export default function TreeView ({ treeViewModel, current, className }: Props) {
   // Build mapping from Move to TreeViewNodes when treeViewModel changes
@@ -92,28 +90,9 @@ export default function TreeView ({ treeViewModel, current, className }: Props) 
     treeViewMoveMap.set("start", startCell);
     return treeViewMoveMap;
   }, [treeViewModel]);
-  // Register remapper so Game can swap a new Move for its parsednode during replay without
-  // triggering a full render, and this keeps commands like clicking in the tree view working.
-  // NO LONGER USED.
   const app = React.useContext(GameContext)!;
-  React.useEffect(() => {
-    if (!app?.setTreeRemapper) return;
-    const remap = (oldKey: Move, newMove: Move) => {
-      // oldkey was a ParsedNode before erasing them as AST, so NOW NEVER CALL THIS VIA GAME
-      const node = treeViewMoveMap.get(oldKey); 
-      if (!node) return;
-      treeViewMoveMap.delete(oldKey);
-      treeViewMoveMap.set(newMove, node);
-      // Update the node to point at the new Move so subsequent lookups/labels use Move data.
-      (node as any).node = newMove;
-      // Optional: if you want an immediate repaint here:
-      // app.bumpTreeHighlightVersion();
-    };
-    app.setTreeRemapper(remap);
-    return () => app.setTreeRemapper(null);
-  }, [app, treeViewMoveMap]);
-  // UI-side “TreeNodeForMove”: Given a Move, return its TreeViewNode.
-  const lookupMoveOrRemap = React.useCallback((key: Move): TreeViewNode | null => {
+  // Given a Move, return its TreeViewNode.
+  const lookupMove = React.useCallback((key: Move): TreeViewNode | null => {
     const n = treeViewMoveMap.get(key);
     debugAssert(n !== undefined, "Current Move should always be present in the tree map.");
     return n;
@@ -285,7 +264,7 @@ export default function TreeView ({ treeViewModel, current, className }: Props) 
   if (root) drawFrom(root);
   // Current highlight
   const startCell = treeViewMoveMap.get("start")!;
-  const currentCell = current ? lookupMoveOrRemap(current) : startCell;
+  const currentCell = current ? lookupMove(current) : startCell;
   // Only draw next selected branch outline if the current node (or start) has branches.
   // If current has branches: highlight the *selected* branch (current.next), falling back to branches[0]
   // If at start and root has branches: highlight Game.firstMove
@@ -294,13 +273,13 @@ export default function TreeView ({ treeViewModel, current, className }: Props) 
     const branches = current.branches;
     if (branches && branches.length > 0) {
       const selected = current.next;
-      nextCell = selected ? lookupMoveOrRemap(selected) : null;
+      nextCell = selected ? lookupMove(selected) : null;
     }
   } else {
     const game = app.getGame();
     const rootBranches = game.branches;
     if (rootBranches !== null && game.firstMove !== null) {
-      nextCell = lookupMoveOrRemap(game.firstMove);
+      nextCell = lookupMove(game.firstMove);
     }
   }  // Return the html
   return (

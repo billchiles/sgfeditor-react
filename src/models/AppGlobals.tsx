@@ -25,7 +25,7 @@ import { fileBridgeElectron, keyBindingBridgeElectron } from '../platforms/elect
 import type { AppStorageBridge, FileBridge, KeyBindingBridge } from "../platforms/bridges";
 import { SGFError, parseFileToMoves} from "./sgfparser";
 import { debugAssert } from "../debug-assert";
-import { Board, AdornmentKinds, modelCoordinateToDisplayLetter, type Move } from "./Board";
+import { Board, AdornmentKinds, modelCoordinateToDisplayLetter} from "./Board";
 import type { ConfirmOptions } from "../components/MessageDialog";
 
 ///
@@ -54,9 +54,6 @@ export type AppGlobals = {
   treeHighlightVersion: number;
   bumpTreeLayoutVersion: () => void;
   bumpTreeHighlightVersion: () => void;
-  // UI layer (TreeView) can register a remapper to swap a ParsedNode for its new Move during replay
-  // NO LONGER USED
-  setTreeRemapper: (fn: ((oldKey: /* ParsedNode */ any, newMove: Move) => void) | null) => void;
 
 
   // UI commands exposed to components:
@@ -233,14 +230,6 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
   const [treeHighlightVersion, setTreeHighlightVersion] = useState(0);
   const bumpTreeHighlightVersion    = useCallback(() => setTreeHighlightVersion(v => v + 1), []);
   //
-  // TREEVIEW MAP
-  // Holds a function that TreeView will provide to swap a new Move for a ParsedNode
-  // NO LONGER USED -- PARSEDNODES ARE GONE
-  const treeRemapperRef = useRef<((oldKey: /* ParsedNode */ any, newMove: Move) => void) | null>(null);
-  const setTreeRemapper = useCallback((fn: ((oldKey: /* ParsedNode */ any, newMove: Move) => void) | null) => {
-    treeRemapperRef.current = fn;
-  }, []);
-  //
   // STABLE ACCESSORS for the current game, getGame never changes, setGame updates with version
   const getGame = useCallback(() => gameRef.current, []);
   // SETGAME -- Callers must call this after setGames if there is a command flow within one render
@@ -254,11 +243,6 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
     g.onChange = bumpVersion;
     g.onTreeLayoutChange = bumpTreeLayoutVersion;
     g.onTreeHighlightChange  = bumpTreeHighlightVersion;
-    g.onParsedNodeReified = (oldKey, newMove) => {
-      // calls into TreeView to delete(oldKey) and set(newMove, node).
-      // onParsedNodeReified -- NO LONGER CALLED after erasing ParsedNodes as AST from parser.
-      treeRemapperRef.current?.(oldKey, newMove); 
-    };
     g.getComments = getComment;
     g.setComments = setComment;    
     bumpVersion();
@@ -815,7 +799,6 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
             getComment, setComment,
             version, bumpVersion, autoSaveWarning,
             treeLayoutVersion, bumpTreeLayoutVersion, treeHighlightVersion, bumpTreeHighlightVersion,
-            setTreeRemapper,
             showHelp: () => runCommand(() => {
               gameRef.current.exitEditMode();
               return openHelpDialog();
@@ -831,7 +814,7 @@ export function GameProvider ({ children, getComment, setComment, openNewGameDia
             getLastCommand, setLastCommand,}),
     [version, bumpVersion, autoSaveWarning, getComment, setComment, openSgf, saveSgf, saveSgfAs, newGame,
      setGames, getGame, setGame, treeLayoutVersion, bumpTreeLayoutVersion, treeHighlightVersion,
-     bumpTreeHighlightVersion, setTreeRemapper, openHelpDialog, openGameInfoDialog, 
+     bumpTreeHighlightVersion, openHelpDialog, openGameInfoDialog,
      openMessageDialog, runCommand]
   );
   // Instead of the following line that requires this file be a .tsx file, I could have used this
